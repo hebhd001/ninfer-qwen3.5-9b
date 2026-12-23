@@ -35,6 +35,17 @@ void launch_split2(const Tensor& x, const Weight& w, Tensor& residual_out, cudaS
 
 template <int Cols>
 void dispatch_shape(const Tensor& x, const Weight& w, Tensor& residual_out, cudaStream_t stream) {
+    if (residual_out.ne[0] == 4096) {
+        if (w.k == 4096) {
+            launch_split2<Cols, 4, 4096>(x, w, residual_out, stream);
+            return;
+        }
+        if (w.k == 12288) {
+            launch_split2<Cols, 12, 12288>(x, w, residual_out, stream);
+            return;
+        }
+        throw std::invalid_argument("q5 linear_add split2: unsupported 9B exact K");
+    }
     if (w.k == 6144) {
         launch_split2<Cols, 6, 6144>(x, w, residual_out, stream);
     } else if (w.k == 17408) {

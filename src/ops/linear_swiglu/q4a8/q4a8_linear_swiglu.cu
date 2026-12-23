@@ -2,7 +2,9 @@
 
 #include "core/device_launch.h"
 #include "core/qtype.h"
+#include "core/weight_view.h"
 #include "ops/common/mma.cuh"
+#include "ops/common/rowsplit_a8_mma.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -12,12 +14,9 @@
 namespace ninfer::ops::detail {
 namespace {
 
-// The registered 27B gate_up profile this route serves.
-constexpr std::int32_t kRows   = 34816;
-constexpr std::int32_t kOut    = kRows / 2; // gate rows [0,17408) then up rows [17408,34816)
-constexpr std::int32_t kCols   = 5120;
-constexpr std::int32_t kGroup  = 64;
-constexpr std::int32_t kGroups = kCols / kGroup;
+// The registered gate_up profiles this route serves: the 27B [34816, 5120] and the 9B
+// [24576, 4096]. Each has its own compiled instantiation below.
+constexpr std::int32_t kGroup = 64;
 
 constexpr int kBM  = 128; // 64 gate rows plus their 64 up partners
 constexpr int kBN  = 128; // tokens
@@ -49,15 +48,31 @@ __device__ __forceinline__ void unpack_q4(unsigned packed, unsigned& w0, unsigne
     w1                  = __byte_perm(even, odd, 0x7362);
 }
 
-// One scale per (token, group of 64). A per-token absmax over all 5120 channels is set by whichever
+// One scale per (token, group of 64). A per-token absmax over all channels is set by whichever
 // channel is largest and starves every other one; a group of 64 confines an outlier to its own
 // group. It is also free where it is used, because the kernel already rescales once per group.
+template <std::int32_t Cols>
 __global__ void quantize_activations(const __nv_bfloat16* __restrict__ x, std::int32_t tokens,
                                      std::int8_t* __restrict__ codes, __half* __restrict__ scales) {
+    constexpr std::int32_t kGroups = Cols / kGroup;
     const std::int32_t token = blockIdx.x;
-    if (token >= tokens) { return; }
+    if (token >= tokens) {
+        // Padded tail of the last 128-token tile: leave zeroes in the activation layout so the
+        // GEMM reads finite values; the epilogue drops these columns.
+        const std::int32_t groups = kGroups;
+        for (std::int32_t g = threadIdx.x; g < groups; g += blockDim.x) {
+            scales[static_cast<std::size_t>(token) * groups + g] = __float2half(0.0F);
+            std::int8_t* dst = codes + static_cast<std::size_t>(token) * Cols +
+                               static_cast<std::size_t>(g) * kGroup;
+            *reinterpret_cast<uint4*>(dst)        = make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4*>(dst + 16)   = make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4*>(dst + 32)   = make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4*>(dst + 48)   = make_uint4(0, 0, 0, 0);
+        }
+        return;
+    }
     for (std::int32_t g = threadIdx.x; g < kGroups; g += blockDim.x) {
-        const __nv_bfloat16* src = x + static_cast<std::size_t>(token) * kCols + g * kGroup;
+        const __nv_bfloat16* src = x + static_cast<std::size_t>(token) * Cols + g * kGroup;
         float amax               = 0.0F;
         for (int j = 0; j < kGroup; ++j) {
             amax = fmaxf(amax, fabsf(__bfloat162float(src[j])));
@@ -66,7 +81,7 @@ __global__ void quantize_activations(const __nv_bfloat16* __restrict__ x, std::i
         scales[static_cast<std::size_t>(token) * kGroups + g] = __float2half(amax / 127.0F);
         const float inv = 127.0F / amax;
         std::int8_t* dst =
-            codes + static_cast<std::size_t>(token) * kCols + static_cast<std::size_t>(g) * kGroup;
+            codes + static_cast<std::size_t>(token) * Cols + static_cast<std::size_t>(g) * kGroup;
         for (int j = 0; j < kGroup; ++j) {
             const float v = __bfloat162float(src[j]) * inv;
             dst[j]        = static_cast<std::int8_t>(max(-127, min(127, __float2int_rn(v))));
@@ -74,10 +89,13 @@ __global__ void quantize_activations(const __nv_bfloat16* __restrict__ x, std::i
     }
 }
 
+template <std::int32_t Rows, std::int32_t Cols>
 __global__ __launch_bounds__(kThreads) void q4a8_swiglu_kernel(
     const std::uint8_t* __restrict__ w_codes, const __half* __restrict__ w_scales,
     const std::int8_t* __restrict__ x_codes, const __half* __restrict__ x_scales,
     __nv_bfloat16* __restrict__ out, std::int32_t tokens) {
+    constexpr std::int32_t Out    = Rows / 2;
+    constexpr std::int32_t Groups = Cols / kGroup;
     extern __shared__ char smem[];
     std::int8_t* const sa  = reinterpret_cast<std::int8_t*>(smem);         // [kBM][kSRow]
     std::int8_t* const sb  = sa + kBM * kSRow;                             // [kBN][kSRow]
@@ -100,7 +118,7 @@ __global__ __launch_bounds__(kThreads) void q4a8_swiglu_kernel(
     const int ld_row = tid >> 2; // 0..127
     const int ld_q   = tid & 3;  // 0..3, sixteen k each
     const int w_abs_row =
-        (ld_row < 64) ? (row_block + ld_row) : (kOut + row_block + (ld_row - 64));
+        (ld_row < 64) ? (row_block + ld_row) : (Out + row_block + (ld_row - 64));
     const int x_token = col_block + ld_row;
 
     // Register-staged prefetch: the reads for group g+1 issue before the MMAs for group g, so
@@ -113,17 +131,17 @@ __global__ __launch_bounds__(kThreads) void q4a8_swiglu_kernel(
     };
     auto load_stage = [&](int g, Stage& s) {
         s.w = *reinterpret_cast<const uint2*>(
-            w_codes + static_cast<std::size_t>(w_abs_row) * (kCols / 2) +
+            w_codes + static_cast<std::size_t>(w_abs_row) * (Cols / 2) +
             static_cast<std::size_t>(g) * (kBK / 2) + ld_q * 8);
         s.x = *reinterpret_cast<const uint4*>(
-            x_codes + static_cast<std::size_t>(x_token) * kCols +
+            x_codes + static_cast<std::size_t>(x_token) * Cols +
             static_cast<std::size_t>(g) * kBK + ld_q * 16);
         if (tid < kBM) {
-            const int r = (tid < 64) ? (row_block + tid) : (kOut + row_block + (tid - 64));
-            s.ws        = w_scales[static_cast<std::size_t>(r) * kGroups + g];
+            const int r = (tid < 64) ? (row_block + tid) : (Out + row_block + (tid - 64));
+            s.ws        = w_scales[static_cast<std::size_t>(r) * Groups + g];
         }
         if (tid < kBN) {
-            s.xs = x_scales[static_cast<std::size_t>(col_block + tid) * kGroups + g];
+            s.xs = x_scales[static_cast<std::size_t>(col_block + tid) * Groups + g];
         }
     };
     // Shared rows hold k permuted: a thread's four MMA operand chunks for one row are the k
@@ -162,9 +180,9 @@ __global__ __launch_bounds__(kThreads) void q4a8_swiglu_kernel(
     store_stage(cur);
     __syncthreads();
 
-    for (int g = 0; g < kGroups; ++g) {
+    for (int g = 0; g < Groups; ++g) {
         Stage next;
-        if (g + 1 < kGroups) { load_stage(g + 1, next); }
+        if (g + 1 < Groups) { load_stage(g + 1, next); }
 
         unsigned af[2][2][4];
         unsigned bf[4][2][2];
@@ -204,14 +222,14 @@ __global__ __launch_bounds__(kThreads) void q4a8_swiglu_kernel(
             }
         }
         __syncthreads();
-        if (g + 1 < kGroups) {
+        if (g + 1 < Groups) {
             store_stage(next);
             __syncthreads();
         }
     }
 
     // Fused SwiGLU: acc[0] is a gate row, acc[1] its up partner, in the same thread's registers.
-    // out is contiguous [kOut, tokens], so element (row, col) sits at col * kOut + row.
+    // out is contiguous [Out, tokens], so element (row, col) sits at col * Out + row.
 #pragma unroll
     for (int n = 0; n < 4; ++n) {
         const int c0 = col_block + (warp_n * 4 + n) * 8 + tig * 2;
@@ -223,32 +241,137 @@ __global__ __launch_bounds__(kThreads) void q4a8_swiglu_kernel(
             const float u0 = acc[1][n][half * 2];
             const float g1 = acc[0][n][half * 2 + 1];
             const float u1 = acc[1][n][half * 2 + 1];
-            out[static_cast<std::size_t>(c0) * kOut + row] =
-                __float2bfloat16(g0 / (1.0F + __expf(-g0)) * u0);
-            out[static_cast<std::size_t>(c0 + 1) * kOut + row] =
-                __float2bfloat16(g1 / (1.0F + __expf(-g1)) * u1);
+            if (c0 < tokens) {
+                out[static_cast<std::size_t>(c0) * Out + row] =
+                    __float2bfloat16(g0 / (1.0F + __expf(-g0)) * u0);
+            }
+            if (c0 + 1 < tokens) {
+                out[static_cast<std::size_t>(c0 + 1) * Out + row] =
+                    __float2bfloat16(g1 / (1.0F + __expf(-g1)) * u1);
+            }
         }
     }
 }
 
-} // namespace
+// Two-pass SwiGLU over the rowsplit A8 kernel: a 512-column tile keeps each weight pass down to
+// one per 512 tokens, which the fused GatePairRows tile (MT=2, BN=128) could not do without
+// exceeding the register budget. The first pass stores the FP32 gate, so the second pass computes
+// the same silu(gate) * up the fused epilogue would.
+struct GateStoreEpilogue {
+    static constexpr bool kPaired = false;
+    float* gate;
+    std::int32_t rows;
+    __device__ void operator()(std::int32_t row, std::int32_t token, float value) const {
+        gate[static_cast<std::size_t>(token) * rows + row] = value;
+    }
+};
 
-bool q4a8_tokens_supported(std::int32_t tokens) { return tokens >= kBN && tokens % kBN == 0; }
+struct SwiGluUpEpilogue {
+    static constexpr bool kPaired = false;
+    const float* gate;
+    __nv_bfloat16* dst;
+    std::int32_t rows;
+    __device__ void operator()(std::int32_t row, std::int32_t token, float up) const {
+        const float g = gate[static_cast<std::size_t>(token) * rows + row];
+        dst[static_cast<std::size_t>(token) * rows + row] =
+            __float2bfloat16(g / (1.0F + __expf(-g)) * up);
+    }
+};
 
-bool q4a8_swiglu_supported(const Weight& gate_up, std::int32_t tokens) {
-    return gate_up.qtype == QType::Q4_G64_FP16 && gate_up.layout == QuantLayout::RowSplit &&
-           gate_up.n == kRows && gate_up.k == kCols && gate_up.group == kGroup &&
-           gate_up.qdata != nullptr && gate_up.scales != nullptr && tokens >= kBN &&
-           tokens % kBN == 0;
+template <std::int32_t Rows, std::int32_t Cols, int kNT>
+void launch_tile(const Tensor& x, const Weight& gate_up, Tensor& out,
+                 WorkspaceArena& workspace, cudaStream_t stream) {
+    namespace a8 = rowsplit_a8;
+    constexpr std::int32_t Out    = Rows / 2;
+    constexpr int kBN             = a8::kWarpsN * kNT * 8;
+    constexpr std::int32_t Groups = Cols / kGroup;
+    const std::int32_t tokens     = x.ne[1];
+    const std::int32_t padded     = a8::padded_tokens(tokens);
+    auto scope                    = workspace.scope();
+    const DeviceSpan codes        = workspace.alloc_bytes(static_cast<std::size_t>(padded) * Cols);
+    const DeviceSpan scales =
+        workspace.alloc_bytes(static_cast<std::size_t>(padded) * Groups * sizeof(__half));
+    const DeviceSpan gate =
+        workspace.alloc_bytes(static_cast<std::size_t>(Out) * tokens * sizeof(float));
+
+    a8::quantize_activations<Cols, kBN><<<padded, 128, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x.data), tokens,
+        reinterpret_cast<std::int8_t*>(codes.data), reinterpret_cast<__half*>(scales.data));
+    CUDA_CHECK(cudaGetLastError());
+
+    using Rows1 = a8::ContiguousRows<1>;
+    const dim3 grid(Out / Rows1::kRowsPerBlock, padded / kBN);
+    const int shift = row_split_panel_shift(gate_up.layout);
+    a8::launch_a8_mma<a8::Q4Codec, Cols, 1, kNT, Rows1, GateStoreEpilogue>(
+        grid, stream, static_cast<const std::uint8_t*>(gate_up.qdata), nullptr,
+        static_cast<const __half*>(gate_up.scales),
+        reinterpret_cast<const std::int8_t*>(codes.data),
+        reinterpret_cast<const __half*>(scales.data), tokens, Rows1{0},
+        GateStoreEpilogue{static_cast<float*>(gate.data), Out}, shift);
+    CUDA_CHECK(cudaGetLastError());
+    a8::launch_a8_mma<a8::Q4Codec, Cols, 1, kNT, Rows1, SwiGluUpEpilogue>(
+        grid, stream, static_cast<const std::uint8_t*>(gate_up.qdata), nullptr,
+        static_cast<const __half*>(gate_up.scales),
+        reinterpret_cast<const std::int8_t*>(codes.data),
+        reinterpret_cast<const __half*>(scales.data), tokens, Rows1{Out},
+        SwiGluUpEpilogue{static_cast<const float*>(gate.data),
+                         reinterpret_cast<__nv_bfloat16*>(out.data), Out},
+        shift);
+    CUDA_CHECK(cudaGetLastError());
 }
 
-std::size_t q4a8_swiglu_workspace_capacity_bytes(std::int32_t min_tokens, std::int32_t max_tokens) {
+template <std::int32_t Rows, std::int32_t Cols>
+void launch_profile(const Tensor& x, const Weight& gate_up, Tensor& out,
+                    WorkspaceArena& workspace, cudaStream_t stream) {
+    // The column tile follows the same 128/256/512 cost choice the GEMM routes use, so a short
+    // prompt's ragged tail (T in 128..383) does not pay for a 512-column tile it cannot fill.
+    const std::int32_t padded = rowsplit_a8::padded_tokens(x.ne[1]);
+    if (padded <= 128) {
+        launch_tile<Rows, Cols, 4>(x, gate_up, out, workspace, stream);
+    } else if (padded <= 256) {
+        launch_tile<Rows, Cols, 8>(x, gate_up, out, workspace, stream);
+    } else {
+        launch_tile<Rows, Cols, 16>(x, gate_up, out, workspace, stream);
+    }
+}
+
+std::size_t workspace_capacity(std::int32_t input_rows, std::int32_t min_tokens,
+                               std::int32_t max_tokens) {
     if (min_tokens <= 0 || max_tokens < min_tokens) {
         throw std::invalid_argument("q4a8 swiglu workspace: invalid token interval");
     }
-    const std::size_t t = static_cast<std::size_t>(max_tokens);
-    // s8 codes plus one FP16 scale per (token, group), each 256-aligned by the arena.
-    return ((t * kCols + 255) / 256) * 256 + ((t * kGroups * sizeof(__half) + 255) / 256) * 256;
+    if (input_rows != 5120 && input_rows != 4096) {
+        throw std::invalid_argument("q4a8 swiglu workspace: unregistered input width");
+    }
+    const std::size_t t      = static_cast<std::size_t>((max_tokens + 511) / 512 * 512);
+    const std::size_t groups = static_cast<std::size_t>(input_rows) / kGroup;
+    const std::size_t out    = input_rows == 4096 ? 12288 : 17408;
+    // s8 codes, one FP16 scale per (token, group), and the FP32 gate plane, 256-aligned.
+    return (((t * static_cast<std::size_t>(input_rows) + 255) / 256) * 256) +
+           (((t * groups * sizeof(__half) + 255) / 256) * 256) +
+           (((static_cast<std::size_t>(max_tokens) * out * sizeof(float) + 255) / 256) * 256);
+}
+
+} // namespace
+
+bool q4a8_tokens_supported(std::int32_t tokens) { return tokens >= kBN; }
+
+bool q4a8_swiglu_supported(const Weight& gate_up, std::int32_t tokens) {
+    const bool shape = (gate_up.n == 34816 && gate_up.k == 5120) ||
+                       (gate_up.n == 24576 && gate_up.k == 4096);
+    return gate_up.qtype == QType::Q4_G64_FP16 && is_row_split(gate_up.layout) && shape &&
+           gate_up.group == kGroup && gate_up.qdata != nullptr && gate_up.scales != nullptr &&
+           tokens >= kBN;
+}
+
+std::size_t q4a8_swiglu_workspace_capacity_bytes(std::int32_t min_tokens, std::int32_t max_tokens) {
+    return workspace_capacity(5120, min_tokens, max_tokens);
+}
+
+std::size_t q4a8_swiglu_workspace_capacity_bytes_for(std::int32_t input_rows,
+                                                      std::int32_t min_tokens,
+                                                      std::int32_t max_tokens) {
+    return workspace_capacity(input_rows, min_tokens, max_tokens);
 }
 
 void q4a8_swiglu_launch(const Tensor& x, const Weight& gate_up, Tensor& out,
@@ -257,27 +380,11 @@ void q4a8_swiglu_launch(const Tensor& x, const Weight& gate_up, Tensor& out,
     if (!q4a8_swiglu_supported(gate_up, tokens)) {
         throw std::invalid_argument("q4a8 swiglu: unsupported profile");
     }
-
-    auto scope             = workspace.scope();
-    const DeviceSpan codes = workspace.alloc_bytes(static_cast<std::size_t>(tokens) * kCols);
-    const DeviceSpan scales =
-        workspace.alloc_bytes(static_cast<std::size_t>(tokens) * kGroups * sizeof(__half));
-
-    quantize_activations<<<tokens, 128, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x.data), tokens,
-        reinterpret_cast<std::int8_t*>(codes.data), reinterpret_cast<__half*>(scales.data));
-
-    const dim3 grid(kOut / 64, tokens / kBN);
-    const std::size_t smem = static_cast<std::size_t>(kBM) * kSRow +
-                             static_cast<std::size_t>(kBN) * kSRow +
-                             (kBM + kBN) * sizeof(__half);
-    q4a8_swiglu_kernel<<<grid, kThreads, smem, stream>>>(
-        static_cast<const std::uint8_t*>(gate_up.qdata),
-        static_cast<const __half*>(gate_up.scales),
-        reinterpret_cast<const std::int8_t*>(codes.data),
-        reinterpret_cast<const __half*>(scales.data),
-        reinterpret_cast<__nv_bfloat16*>(out.data), tokens);
-    CUDA_CHECK(cudaGetLastError());
+    if (gate_up.n == 24576) {
+        launch_profile<24576, 4096>(x, gate_up, out, workspace, stream);
+    } else {
+        launch_profile<34816, 5120>(x, gate_up, out, workspace, stream);
+    }
 }
 
 } // namespace ninfer::ops::detail

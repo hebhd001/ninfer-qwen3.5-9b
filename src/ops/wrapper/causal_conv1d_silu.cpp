@@ -1,5 +1,6 @@
 // ninfer::ops - causal_conv1d wrapper: public api validation and launcher dispatch.
 #include "ninfer/ops/causal_conv1d_silu.h"
+#include "ops/common/op_prof.h"
 
 #include "ninfer/ops/gdn_gating.h"
 #include "ops/launcher/causal_conv1d.h" // detail::causal_conv1d_*_launch
@@ -242,6 +243,7 @@ void require_split_nonoverlap(const Tensor& x, const Tensor& weight, const Tenso
 
 void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const Tensor& conv_state_in,
                         Tensor& conv_state_out, Tensor& out, cudaStream_t stream) {
+    NINFER_OP_PROF_T("causal_conv1d_silu", stream, x.ne[1]);
     if (x.dtype != DType::BF16 || (weight.dtype != DType::BF16 && weight.dtype != DType::FP32) ||
         conv_state_in.dtype != DType::BF16 || conv_state_out.dtype != DType::BF16 ||
         out.dtype != DType::BF16) {
@@ -281,6 +283,8 @@ void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const Tensor& con
 void causal_conv1d_silu_split(const Tensor& x, const Tensor& weight, const Tensor& conv_state_in,
                               Tensor& conv_state_out, Tensor& out0, Tensor& out1, Tensor& out2,
                               cudaStream_t stream, const GdnGatingOperands* gating) {
+    NINFER_OP_PROF_T("conv_split", stream, x.ne[1]);
+    NINFER_SYNC_PROBE("conv_split", stream);
     if (gating != nullptr) {
         // The gates' own contract first (gdn_gating's validation), then the convolution's.
         const GdnGatingOperands& o = *gating;

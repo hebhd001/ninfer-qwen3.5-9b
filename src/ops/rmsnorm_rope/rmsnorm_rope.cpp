@@ -1,4 +1,5 @@
 #include "ninfer/ops/rmsnorm_rope.h"
+#include "ops/common/op_prof.h"
 
 #include "ops/rmsnorm_rope/launch.h"
 
@@ -113,6 +114,8 @@ void rmsnorm_rope(const Tensor& positions, const Tensor& norm_weight, Tensor& x,
 void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight, const Tensor& k_norm_weight,
                   const Tensor& q_in, const Tensor& k_in, Tensor& q_out, Tensor& k_out,
                   cudaStream_t stream) {
+    NINFER_OP_PROF_T("rmsnorm_rope", stream, q_in.ne[2]);
+    NINFER_SYNC_PROBE("rmsnorm_rope", stream);
     const std::int32_t tokens      = q_in.ne[2];
     const std::int32_t query_heads = q_in.ne[1];
     const std::int32_t key_heads   = k_in.ne[1];
@@ -121,9 +124,10 @@ void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight, const Te
         throw std::invalid_argument(
             "rmsnorm_rope: text T must be positive and fit the launch grid");
     }
-    if (!((query_heads == 16 && key_heads == 2) || (query_heads == 24 && key_heads == 4) ||
-          (query_heads == 24 && key_heads == 2))) {
-        throw std::invalid_argument("rmsnorm_rope: text (Q,K) must be (16,2), (24,4) or (24,2)");
+    if (!((query_heads == 16 && (key_heads == 2 || key_heads == 4)) ||
+          (query_heads == 24 && key_heads == 4) || (query_heads == 24 && key_heads == 2))) {
+        throw std::invalid_argument("rmsnorm_rope: text (Q,K) must be (16,2), (16,4), (24,4) or "
+                                    "(24,2)");
     }
     require_tensor(q_in, DType::BF16, {kTextHeadDim, query_heads, tokens, 1}, "text q in");
     require_tensor(k_in, DType::BF16, {kTextHeadDim, key_heads, tokens, 1}, "text k in");

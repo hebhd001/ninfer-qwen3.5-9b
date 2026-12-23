@@ -1,5 +1,6 @@
 // ninfer::ops - gdn_gating wrapper: public api validation and launcher dispatch.
 #include "ninfer/ops/gdn_gating.h"
+#include "ops/common/op_prof.h"
 
 #include "ops/launcher/gdn_gating.h" // detail::gdn_gating_launch
 
@@ -58,6 +59,7 @@ void require_same_gate_shape(const Tensor& ref, const Tensor& t, const char* lab
 
 void gdn_gating(const Tensor& a, const Tensor& b, const Tensor& A_log, const Tensor& dt_bias,
                 Tensor& g, Tensor& beta, cudaStream_t stream, bool a_is_log) {
+    NINFER_OP_PROF_T("gdn_gating", stream, a.ne[1]);
     if (a.dtype != DType::BF16 || b.dtype != DType::BF16) {
         throw std::invalid_argument("gdn_gating: a/b must be BF16");
     }

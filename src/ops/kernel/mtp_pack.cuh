@@ -23,34 +23,33 @@ __global__ void mtp_pack_fc_input_kernel(const __nv_bfloat16* embedding_norm,
     out[out_base + rows + row]  = hidden_norm[in_idx];
 }
 
+// Rows are [q: q_rows][k: kv_rows][gate: q_rows][value: kv_rows] per token, where q_rows and
+// kv_rows are head_dim * heads of the MTP attention: 27B's 6144/1024 and the 9B's 4096/1024.
 __global__ void mtp_split_attn_in_kernel(const __nv_bfloat16* attn_in, __nv_bfloat16* q,
                                          __nv_bfloat16* k, __nv_bfloat16* gate, __nv_bfloat16* v,
-                                         std::int32_t tokens) {
+                                         std::int32_t tokens, int q_rows, int kv_rows,
+                                         int total_rows) {
     const std::int64_t idx = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
-    const std::int64_t n   = static_cast<std::int64_t>(kMtpAttnRows) * tokens;
+    const std::int64_t n   = static_cast<std::int64_t>(total_rows) * tokens;
     if (idx >= n) { return; }
 
-    const int row             = static_cast<int>(idx % kMtpAttnRows);
-    const int token           = static_cast<int>(idx / kMtpAttnRows);
+    const int row             = static_cast<int>(idx % total_rows);
+    const int token           = static_cast<int>(idx / total_rows);
     const __nv_bfloat16 value = attn_in[idx];
 
-    if (row < kMtpQRows) {
-        q[static_cast<std::int64_t>(token) * kMtpQRows + row] = value;
+    if (row < q_rows) { q[static_cast<std::int64_t>(token) * q_rows + row] = value; return; }
+    if (row < q_rows + kv_rows) {
+        const int local = row - q_rows;
+        k[static_cast<std::int64_t>(token) * kv_rows + local] = value;
         return;
     }
-    if (row < kMtpQRows + kMtpKvRows) {
-        const int local                                          = row - kMtpQRows;
-        k[static_cast<std::int64_t>(token) * kMtpKvRows + local] = value;
+    if (row < 2 * q_rows + kv_rows) {
+        const int local = row - q_rows - kv_rows;
+        gate[static_cast<std::int64_t>(token) * q_rows + local] = value;
         return;
     }
-    if (row < kMtpQRows + kMtpKvRows + kMtpQRows) {
-        const int local                                            = row - kMtpQRows - kMtpKvRows;
-        gate[static_cast<std::int64_t>(token) * kMtpQRows + local] = value;
-        return;
-    }
-
-    const int local = row - kMtpQRows - kMtpKvRows - kMtpQRows;
-    v[static_cast<std::int64_t>(token) * kMtpKvRows + local] = value;
+    const int local = row - 2 * q_rows - kv_rows;
+    v[static_cast<std::int64_t>(token) * kv_rows + local] = value;
 }
 
 } // namespace ninfer::ops

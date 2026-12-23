@@ -33,10 +33,13 @@ void mtp_split_attn_in_launch(const Tensor& attn_in, Tensor& q, Tensor& k, Tenso
     const std::int64_t n = static_cast<std::int64_t>(attn_in.ne[0]) * attn_in.ne[1];
     const int grid =
         static_cast<int>(std::max<std::int64_t>(1, div_up(n, static_cast<std::int64_t>(kBlock))));
+    const int q_rows     = q.ne[0] * q.ne[1];
+    const int kv_rows    = k.ne[0] * k.ne[1];
+    const int total_rows = attn_in.ne[0];
     mtp_split_attn_in_kernel<<<grid, kBlock, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(attn_in.data), static_cast<__nv_bfloat16*>(q.data),
         static_cast<__nv_bfloat16*>(k.data), static_cast<__nv_bfloat16*>(gate.data),
-        static_cast<__nv_bfloat16*>(v.data), attn_in.ne[1]);
+        static_cast<__nv_bfloat16*>(v.data), attn_in.ne[1], q_rows, kv_rows, total_rows);
     CUDA_CHECK(cudaGetLastError());
 }
 

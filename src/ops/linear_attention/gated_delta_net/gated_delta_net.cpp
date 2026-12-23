@@ -1,4 +1,5 @@
 #include "ninfer/ops/gated_delta_net.h"
+#include "ops/common/op_prof.h"
 #include "ninfer/ops/batch_rows.h"
 
 
@@ -350,6 +351,7 @@ std::size_t gated_delta_net_workspace_capacity_bytes(std::int32_t qk_heads,
 void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
                      const Tensor& beta, float scale, bool normalize_qk, WorkspaceArena& ws,
                      Tensor& ssm_state, Tensor& out, cudaStream_t stream) {
+    NINFER_OP_PROF_T("gated_delta_net", stream, q.ne[2]);
     if (q.ne[2] != 1) {
         gated_delta_net(q, k, v, g, beta, scale, normalize_qk, ws, ssm_state, ssm_state, out,
                         stream);
@@ -368,6 +370,8 @@ void gated_delta_net_batch_update(const Tensor& q, const Tensor& k, const Tensor
                                   const Tensor& source_state_slots,
                                   const Tensor& destination_state_slots, Tensor& out,
                                   cudaStream_t stream) {
+    NINFER_OP_PROF_T("gdn_batch_update", stream, q.ne[2]);
+    NINFER_SYNC_PROBE("gdn_batch_update", stream);
     validate_recurrent_batch_update(q, k, v, g, beta, scale, ssm_states, source_state_slots,
                                     destination_state_slots, out);
 
@@ -414,6 +418,7 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
                      const Tensor& beta, float scale, bool normalize_qk, WorkspaceArena& ws,
                      const Tensor& ssm_state_in, Tensor& ssm_state_out, Tensor& out,
                      cudaStream_t stream) {
+    NINFER_OP_PROF_T("gated_delta_net", stream, q.ne[2]);
     validate_chunked(q, k, v, g, beta, scale, ssm_state_in, ssm_state_out, out);
     if (two_stage_route(v.ne[1], q.ne[2])) {
         run_two_stage(q, k, v, g, beta, scale, normalize_qk, ws, ssm_state_in, {}, ssm_state_out,

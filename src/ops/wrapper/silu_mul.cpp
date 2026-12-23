@@ -4,12 +4,14 @@
 #include "ninfer/ops/silu_mul.h"
 
 #include "ops/launcher/silu_and_mul.h" // detail::silu_and_mul_launch
+#include "ops/common/op_prof.h"
 
 #include <stdexcept>
 
 namespace ninfer::ops {
 
 void silu_mul(const Tensor& gate, const Tensor& up, Tensor& out, cudaStream_t stream) {
+    NINFER_SYNC_PROBE("silu_mul", stream);
     if ((gate.dtype != DType::BF16 && gate.dtype != DType::FP32) || up.dtype != gate.dtype ||
         out.dtype != DType::BF16) {
         throw std::invalid_argument("silu_mul: gate/up must be BF16 or FP32 alike, out BF16");

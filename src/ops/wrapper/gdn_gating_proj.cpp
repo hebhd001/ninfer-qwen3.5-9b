@@ -1,6 +1,7 @@
 #include "core/qtype.h"
 #include "core/weight.h"
 #include "ninfer/ops/gdn_gating_proj.h"
+#include "ops/common/op_prof.h"
 
 #include "ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_plan.h"
 
@@ -58,7 +59,20 @@ GdnControlParentGeometry require_bf16_parent(const Weight& parent) {
         require_bf16_weight(parent, 64, 2048, "ab_weight");
         return {.input_rows = 2048, .heads = 32};
     }
+    if (parent.n == 64 && parent.k == 4096) {
+        require_bf16_weight(parent, 64, 4096, "ab_weight");
+        return {.input_rows = 4096, .heads = 32};
+    }
     throw std::invalid_argument("gdn_gating_proj: unsupported ab_weight geometry");
+}
+
+// The registered GDN control geometries: Qwen3.6-27B (5120/48), Qwen3.6-35B-A3B (2048/32) and
+// Qwen3.5-9B (4096/32).
+void require_gating_geometry(std::int32_t input_rows, std::int32_t heads, const char* op) {
+    if (!((input_rows == 5120 && heads == 48) || (input_rows == 2048 && heads == 32) ||
+          (input_rows == 4096 && heads == 32))) {
+        throw std::invalid_argument(std::string(op) + ": unsupported gating geometry");
+    }
 }
 
 void require_vector_tensor(const Tensor& t, DType dtype, std::int32_t n0, const char* op,
@@ -104,15 +118,19 @@ std::size_t gdn_norm_gating_proj_workspace_capacity_bytes(std::int32_t heads,
 void gdn_gating_proj(const Tensor& x, const Weight& a_weight, const Weight& b_weight,
                      const Tensor& A_log, const Tensor& dt_bias, WorkspaceArena& ws, Tensor& g,
                      Tensor& beta, DeviceExecutionView execution) {
+    NINFER_OP_PROF_T("gdn_gating_proj", execution.stream, x.ne[1]);
     constexpr const char* op  = "gdn_gating_proj";
     const std::int32_t tokens = x.ne[1];
-    require_sequence_tensor(x, DType::BF16, 5120, tokens, op, "x");
-    require_vector_tensor(A_log, DType::FP32, 48, op, "A_log");
-    require_vector_tensor(dt_bias, DType::FP32, 48, op, "dt_bias");
-    require_sequence_tensor(g, DType::FP32, 48, tokens, op, "g");
-    require_sequence_tensor(beta, DType::FP32, 48, tokens, op, "beta");
-    require_bf16_weight(a_weight, 48, 5120, "a_weight");
-    require_bf16_weight(b_weight, 48, 5120, "b_weight");
+    const std::int32_t hidden = x.ne[0];
+    const std::int32_t heads  = A_log.ne[0];
+    require_gating_geometry(hidden, heads, op);
+    require_sequence_tensor(x, DType::BF16, hidden, tokens, op, "x");
+    require_vector_tensor(A_log, DType::FP32, heads, op, "A_log");
+    require_vector_tensor(dt_bias, DType::FP32, heads, op, "dt_bias");
+    require_sequence_tensor(g, DType::FP32, heads, tokens, op, "g");
+    require_sequence_tensor(beta, DType::FP32, heads, tokens, op, "beta");
+    require_bf16_weight(a_weight, heads, hidden, "a_weight");
+    require_bf16_weight(b_weight, heads, hidden, "b_weight");
     require_execution(execution, op);
 
     detail::bf16_gdn_gating_dispatch(x, a_weight, b_weight, A_log, dt_bias, ws, g, beta, execution);
@@ -142,19 +160,23 @@ void gdn_norm_gating_proj(const Tensor& x, const Tensor& norm_weight, float eps,
                           Tensor& beta, DeviceExecutionView execution, void* vector_input,
                           bool transposed) {
     constexpr const char* op  = "gdn_norm_gating_proj";
+    NINFER_OP_PROF_T("gdn_norm_gating_proj", execution.stream, x.ne[1]);
     const std::int32_t tokens = x.ne[1];
+    const std::int32_t hidden = x.ne[0];
+    const std::int32_t heads  = A_log.ne[0];
     if (!(eps > 0.0F) || !std::isfinite(eps)) {
         throw std::invalid_argument("gdn_norm_gating_proj: eps must be positive and finite");
     }
-    require_sequence_tensor(x, DType::BF16, 5120, tokens, op, "x");
-    require_vector_tensor(norm_weight, DType::BF16, 5120, op, "norm_weight");
-    require_sequence_tensor(h, DType::BF16, 5120, tokens, op, "h");
-    require_vector_tensor(A_log, DType::FP32, 48, op, "A_log");
-    require_vector_tensor(dt_bias, DType::FP32, 48, op, "dt_bias");
-    require_sequence_tensor(g, DType::FP32, 48, tokens, op, "g");
-    require_sequence_tensor(beta, DType::FP32, 48, tokens, op, "beta");
-    require_bf16_weight(a_weight, 48, 5120, "a_weight");
-    require_bf16_weight(b_weight, 48, 5120, "b_weight");
+    require_gating_geometry(hidden, heads, op);
+    require_sequence_tensor(x, DType::BF16, hidden, tokens, op, "x");
+    require_vector_tensor(norm_weight, DType::BF16, hidden, op, "norm_weight");
+    require_sequence_tensor(h, DType::BF16, hidden, tokens, op, "h");
+    require_vector_tensor(A_log, DType::FP32, heads, op, "A_log");
+    require_vector_tensor(dt_bias, DType::FP32, heads, op, "dt_bias");
+    require_sequence_tensor(g, DType::FP32, heads, tokens, op, "g");
+    require_sequence_tensor(beta, DType::FP32, heads, tokens, op, "beta");
+    require_bf16_weight(a_weight, heads, hidden, "a_weight");
+    require_bf16_weight(b_weight, heads, hidden, "b_weight");
     require_execution(execution, op);
 
     detail::bf16_gdn_norm_gating_dispatch(x, norm_weight, eps, h, a_weight, b_weight, A_log,
@@ -196,20 +218,23 @@ void gdn_norm_gating_proj_rotated(const Tensor& x, const Tensor& norm_weight, fl
                                   bool transposed) {
     constexpr const char* op  = "gdn_norm_gating_proj_rotated";
     const std::int32_t tokens = x.ne[1];
+    const std::int32_t hidden = x.ne[0];
+    const std::int32_t heads  = A_log.ne[0];
     if (!(eps > 0.0F) || !std::isfinite(eps)) {
         throw std::invalid_argument(
             "gdn_norm_gating_proj_rotated: eps must be positive and finite");
     }
-    require_sequence_tensor(x, DType::BF16, 5120, tokens, op, "x");
-    require_vector_tensor(norm_weight, DType::BF16, 5120, op, "norm_weight");
-    require_vector_tensor(signs, DType::BF16, 5120, op, "signs");
-    require_sequence_tensor(h, DType::BF16, 5120, tokens, op, "h");
-    require_vector_tensor(A_log, DType::FP32, 48, op, "A_log");
-    require_vector_tensor(dt_bias, DType::FP32, 48, op, "dt_bias");
-    require_sequence_tensor(g, DType::FP32, 48, tokens, op, "g");
-    require_sequence_tensor(beta, DType::FP32, 48, tokens, op, "beta");
-    require_bf16_weight(a_weight, 48, 5120, "a_weight");
-    require_bf16_weight(b_weight, 48, 5120, "b_weight");
+    require_gating_geometry(hidden, heads, op);
+    require_sequence_tensor(x, DType::BF16, hidden, tokens, op, "x");
+    require_vector_tensor(norm_weight, DType::BF16, hidden, op, "norm_weight");
+    require_vector_tensor(signs, DType::BF16, hidden, op, "signs");
+    require_sequence_tensor(h, DType::BF16, hidden, tokens, op, "h");
+    require_vector_tensor(A_log, DType::FP32, heads, op, "A_log");
+    require_vector_tensor(dt_bias, DType::FP32, heads, op, "dt_bias");
+    require_sequence_tensor(g, DType::FP32, heads, tokens, op, "g");
+    require_sequence_tensor(beta, DType::FP32, heads, tokens, op, "beta");
+    require_bf16_weight(a_weight, heads, hidden, "a_weight");
+    require_bf16_weight(b_weight, heads, hidden, "b_weight");
     require_execution(execution, op);
     if ((reinterpret_cast<std::uintptr_t>(signs.data) & 15U) != 0 ||
         (reinterpret_cast<std::uintptr_t>(h.data) & 15U) != 0) {

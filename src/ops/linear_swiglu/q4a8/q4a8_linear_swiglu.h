@@ -37,6 +37,9 @@ namespace ninfer::ops::detail {
 // Transient bytes this route needs for the quantised activation planes over [min,max] tokens.
 [[nodiscard]] std::size_t q4a8_swiglu_workspace_capacity_bytes(std::int32_t min_tokens,
                                                                std::int32_t max_tokens);
+[[nodiscard]] std::size_t q4a8_swiglu_workspace_capacity_bytes_for(std::int32_t input_rows,
+                                                                    std::int32_t min_tokens,
+                                                                    std::int32_t max_tokens);
 
 // x is contiguous BF16 [k, tokens]; out is contiguous BF16 [n/2, tokens].
 void q4a8_swiglu_launch(const Tensor& x, const Weight& gate_up, Tensor& out,

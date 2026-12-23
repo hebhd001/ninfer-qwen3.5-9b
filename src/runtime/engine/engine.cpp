@@ -620,8 +620,14 @@ EngineOptions with_family_speculation(EngineOptions options) {
             speculative.draft_tokens = volta ? SpeculativeOptions::kAutomaticVoltaDenseDFlash2Tokens
                                              : SpeculativeOptions::kAutomaticDenseDFlash2Tokens;
         } else if (components.contains("mtp")) {
-            speculative.backend      = SpeculativeBackend::Mtp;
-            speculative.draft_tokens = SpeculativeOptions::kAutomaticDraftTokens;
+            speculative.backend = SpeculativeBackend::Mtp;
+            // A compact dense model's verification round costs enough relative to its draft that
+            // one verified draft beats the wider default: on Qwen3.5-9B the 3-draft round accepts
+            // 2.0 tok/round at 45 tok/s while one draft accepts 1.74 at 54 tok/s.
+            const bool compact_dense =
+                dense && config.value("hidden_size", std::int64_t{0}) > 0 &&
+                config.value("hidden_size", std::int64_t{0}) <= 4096;
+            speculative.draft_tokens = compact_dense ? 1 : SpeculativeOptions::kAutomaticDraftTokens;
         } else {
             return options;
         }

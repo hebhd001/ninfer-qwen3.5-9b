@@ -40,7 +40,8 @@ bool fused_text_qk_norm_rope(const Tensor& positions, const RopeConfig& rope,
     return positions.ne[1] == 1 && tokens <= kFusedTextQkNormRopeMaximumTokens &&
            ops::rmsnorm_rope_constants_match(rope.rope_theta, rms_norm_eps) &&
            attention.head_dim == 256 && rope.rotary_dim == 64 &&
-           ((attention.num_attention_heads == 16 && attention.num_key_value_heads == 2) ||
+           ((attention.num_attention_heads == 16 &&
+             (attention.num_key_value_heads == 2 || attention.num_key_value_heads == 4)) ||
             (attention.num_attention_heads == 24 && attention.num_key_value_heads == 4));
 }
 

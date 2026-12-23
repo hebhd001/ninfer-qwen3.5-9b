@@ -15,6 +15,8 @@ namespace ninfer::ops::detail {
 [[nodiscard]] Q5Launch select_q5_n5120_k17408(std::int32_t tokens);
 [[nodiscard]] Q5Launch select_q5_n1152_k1152(std::int32_t tokens);
 [[nodiscard]] Q5Launch select_q5_n1152_k4304(std::int32_t tokens);
+[[nodiscard]] Q5Launch select_q5_k4096(std::int32_t tokens);
+[[nodiscard]] Q5Launch select_q5_n4096_k12288(std::int32_t tokens);
 
 [[nodiscard]] Q5Launch select_q5_n1024_k5120_unified(std::int32_t tokens);
 [[nodiscard]] Q5Launch select_q5_n1152_k1152_unified(std::int32_t tokens);

@@ -1,5 +1,6 @@
 // ninfer::ops - causal cached Softmax Attention validation and finite route dispatch.
 #include "ninfer/ops/softmax_attention.h"
+#include "ops/common/op_prof.h"
 
 #include "ninfer/ops/batch_rows.h"
 #include "ninfer/ops/sigmoid_mul.h"
@@ -331,12 +332,13 @@ struct SmallTTileWorkspace {
 // The partials and per-tile metadata of the parallel query tiles over `width` columns.
 template <class Allocator>
 SmallTTileWorkspace allocate_small_t_tile_workspace(Allocator& workspace, std::int32_t q_heads,
-                                                    std::int32_t width, std::int32_t tile_width,
+                                                    std::int32_t kv_heads, std::int32_t width,
+                                                    std::int32_t tile_width,
                                                     KvCacheStorage storage,
                                                     CausalAttentionExecutionEnvelope envelope) {
     const std::int32_t tiles  = width / tile_width;
-    const std::int32_t splits = detail::causal_attention_split_capacity(q_heads, tile_width,
-                                                                        storage, envelope, tiles);
+    const std::int32_t splits = detail::causal_attention_split_capacity(
+        q_heads, kv_heads, tile_width, storage, envelope, tiles);
     SmallTWorkspace partial =
         allocate_small_t_workspace(workspace, q_heads, tile_width, splits, tiles);
     Tensor valid = workspace.alloc(DType::I32, {tiles});
@@ -346,8 +348,9 @@ SmallTTileWorkspace allocate_small_t_tile_workspace(Allocator& workspace, std::i
 
 template <typename Launch>
 void for_each_small_t_chunk(const Tensor& q, const Tensor& positions, WorkspaceArena& workspace,
-                            KvCacheStorage cache_storage, CausalAttentionExecutionEnvelope envelope,
-                            Tensor& out, Launch&& launch) {
+                            std::int32_t kv_heads, KvCacheStorage cache_storage,
+                            CausalAttentionExecutionEnvelope envelope, Tensor& out,
+                            Launch&& launch) {
     for (std::int32_t begin = 0; begin < q.ne[2];
          begin +=
          causal_attention_chunk_tokens(q.ne[1], q.ne[2], 1, cache_storage, envelope)) {
@@ -355,8 +358,8 @@ void for_each_small_t_chunk(const Tensor& q, const Tensor& positions, WorkspaceA
             causal_attention_chunk_tokens(q.ne[1], q.ne[2], 1, cache_storage, envelope),
             q.ne[2] - begin);
         auto chunk_scope = workspace.scope();
-        const std::int32_t splits =
-            detail::causal_attention_split_capacity(q.ne[1], count, cache_storage, envelope);
+        const std::int32_t splits = detail::causal_attention_split_capacity(
+            q.ne[1], kv_heads, count, cache_storage, envelope);
         SmallTWorkspace partial = allocate_small_t_workspace(workspace, q.ne[1], count, splits, 1);
         Tensor q_chunk          = q.slice(2, begin, count);
         Tensor position_chunk   = positions.slice(0, begin, count);
@@ -380,7 +383,7 @@ bool launch_chunked_small_t(const Tensor& q, const Tensor& k, const Tensor& v,
                                              stream);
         auto tile_scope = workspace.scope();
         SmallTTileWorkspace tiles = allocate_small_t_tile_workspace(
-            workspace, q.ne[1], q.ne[2], tile, cache.storage, envelope);
+            workspace, q.ne[1], cache.num_kv_heads, q.ne[2], tile, cache.storage, envelope);
         detail::causal_attention_small_t_tiles_launch(
             q, positions, valid_columns.data == nullptr ? nullptr : &valid_columns, &table_rows,
             scale, cache, envelope, tile, tiles.valid, tiles.rows, tiles.partial.acc,
@@ -395,7 +398,7 @@ bool launch_chunked_small_t(const Tensor& q, const Tensor& k, const Tensor& v,
                                              q.ne[2] - begin);
         auto chunk_scope          = workspace.scope();
         const std::int32_t splits = detail::causal_attention_split_capacity(
-            q.ne[1], count, cache.storage, envelope, q.ne[3]);
+            q.ne[1], cache.num_kv_heads, count, cache.storage, envelope, q.ne[3]);
         SmallTWorkspace partial =
             allocate_small_t_workspace(workspace, q.ne[1], count, splits, q.ne[3]);
         detail::causal_attention_small_t_launch(q, k, v, positions, valid_columns, table_rows,
@@ -415,7 +418,7 @@ void launch_cached_chunked_small_t(const Tensor& q, const Tensor& positions, flo
         tile > 0) {
         auto tile_scope = workspace.scope();
         SmallTTileWorkspace tiles = allocate_small_t_tile_workspace(
-            workspace, q.ne[1], q.ne[2], tile, cache.storage, envelope);
+            workspace, q.ne[1], cache.num_kv_heads, q.ne[2], tile, cache.storage, envelope);
         detail::causal_attention_small_t_tiles_launch(
             q, positions, nullptr, nullptr, scale, single_row_paged_kv_batch_view(cache), envelope,
             tile, tiles.valid, tiles.rows, tiles.partial.acc, tiles.partial.m, tiles.partial.l,
@@ -423,7 +426,7 @@ void launch_cached_chunked_small_t(const Tensor& q, const Tensor& positions, flo
         return;
     }
     for_each_small_t_chunk(
-        q, positions, workspace, cache.storage, envelope, out,
+        q, positions, workspace, cache.num_kv_heads, cache.storage, envelope, out,
         [&](std::int32_t, std::int32_t, const Tensor& q_chunk, const Tensor& position_chunk,
             SmallTWorkspace& partial, Tensor& out_chunk) {
             detail::causal_attention_cached_small_t_launch(q_chunk, position_chunk, scale, cache,
@@ -672,7 +675,7 @@ static std::size_t workspace_capacity_bytes(AttentionHeadGeometry geometry,
 
     const auto chunk_capacity = [&](std::int32_t width) {
         const std::int32_t splits = detail::causal_attention_split_capacity(
-            q_heads, width, cache_storage, envelope, batch_size);
+            q_heads, geometry.kv_heads, width, cache_storage, envelope, batch_size);
         WorkspaceLayoutBuilder layout;
         (void)allocate_small_t_workspace(layout, q_heads, width, splits, batch_size);
         return layout.peak_bytes(1);
@@ -687,8 +690,8 @@ static std::size_t workspace_capacity_bytes(AttentionHeadGeometry geometry,
                 q_heads, width, batch_size, cache_storage);
             tile > 0) {
             WorkspaceLayoutBuilder layout;
-            (void)allocate_small_t_tile_workspace(layout, q_heads, width, tile, cache_storage,
-                                                  envelope);
+            (void)allocate_small_t_tile_workspace(layout, q_heads, geometry.kv_heads, width, tile,
+                                                  cache_storage, envelope);
             return layout.peak_bytes(1);
         }
         for (std::int32_t begin = 0; begin < width;
@@ -802,6 +805,8 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                               Tensor& out, cudaStream_t stream, const Tensor* gate,
                               Tensor* partial) {
     constexpr const char* op = "causal_softmax_attention";
+    NINFER_OP_PROF_T("causal_attn", stream, q.ne[2]);
+    NINFER_SYNC_PROBE("causal_attn", stream);
     validate_batched_attention_tensors(q, positions, valid_columns, kv_table_rows, out, cache,
                                        geometry, envelope, scale, op);
     if (k.dtype != DType::BF16 || v.dtype != DType::BF16) {
@@ -876,8 +881,8 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
         return;
     }
     if (route == detail::CausalAttentionRoute::SmallT) {
-        const std::int32_t splits =
-            detail::causal_attention_split_capacity(q.ne[1], width, cache.storage, envelope, batch);
+        const std::int32_t splits = detail::causal_attention_split_capacity(
+            q.ne[1], geometry.kv_heads, width, cache.storage, envelope, batch);
         SmallTWorkspace partial =
             allocate_small_t_workspace(workspace, q.ne[1], width, splits, batch);
         // Only the shared BF16/INT8-family reducer carries a gate; its epilogue rounds exactly as
@@ -1010,6 +1015,7 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
                                      CausalAttentionExecutionEnvelope envelope,
                                      WorkspaceArena& workspace, Tensor& out, cudaStream_t stream) {
     constexpr const char* op = "causal_softmax_attention_cached";
+    NINFER_OP_PROF_T("causal_attn_cached", stream, q.ne[2]);
     validate_attention_tensors(q, positions, out, geometry, cache, envelope, scale, op);
     if (cache.page_stride != 1) {
         throw std::invalid_argument(
@@ -1028,8 +1034,8 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
         return;
     }
     if (route == detail::CausalAttentionRoute::SmallT) {
-        const std::int32_t splits =
-            detail::causal_attention_split_capacity(q.ne[1], q.ne[2], cache.storage, envelope);
+        const std::int32_t splits = detail::causal_attention_split_capacity(
+            q.ne[1], cache.num_kv_heads, q.ne[2], cache.storage, envelope);
         SmallTWorkspace partial =
             allocate_small_t_workspace(workspace, q.ne[1], q.ne[2], splits, 1);
         detail::causal_attention_cached_small_t_launch(

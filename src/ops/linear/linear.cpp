@@ -1,6 +1,7 @@
 #include "core/device_launch.h"
 #include "core/qtype.h"
 #include "core/weight.h"
+#include "ops/common/op_prof.h"
 #include "ninfer/ops/linear.h"
 
 #include "ops/linear/bf16/bf16_dispatch.h"
@@ -22,6 +23,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -257,11 +260,31 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
 
 void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
             WorkspaceArena& workspace, cudaStream_t stream, const void* vector_input) {
+    NINFER_OP_PROF_T4("linear", stream, x.ne[1], w.k, w.n, static_cast<long long>(w.qtype));
     validate_linear_semantics(x, w, out, policy);
+    static const bool probe = std::getenv("NINFER_LINEAR_PROBE") != nullptr;
+    if (probe && w.k == 4096 && x.ne[1] == 1) {
+        cudaEvent_t a = nullptr;
+        cudaEvent_t b = nullptr;
+        cudaEventCreate(&a);
+        cudaEventCreate(&b);
+        cudaEventRecord(a, stream);
+        dispatch_linear(x, w, out, policy, &workspace, stream, vector_input);
+        cudaEventRecord(b, stream);
+        cudaEventSynchronize(b);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, a, b);
+        std::fprintf(stderr, "[probe] linear n=%d k=%d qtype=%d %.4f ms\n", w.n, w.k,
+                     static_cast<int>(w.qtype), ms);
+        cudaEventDestroy(a);
+        cudaEventDestroy(b);
+        return;
+    }
     dispatch_linear(x, w, out, policy, &workspace, stream, vector_input);
 }
 
 void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
+    NINFER_OP_PROF_T4("linear", stream, x.ne[1], w.k, w.n, static_cast<long long>(w.qtype));
     validate_linear_semantics(x, w, out, LinearPolicy::A16Only);
     dispatch_linear(x, w, out, LinearPolicy::A16Only, nullptr, stream);
 }

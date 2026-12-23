@@ -30,6 +30,7 @@
 #include "ninfer/ops/loop.h"
 #include "ninfer/ops/readout_logprobs.h"
 #include "ninfer/ops/linear.h"
+#include "ops/common/op_prof.h"
 #include "ninfer/ops/kv_cache_append.h"
 #include "ninfer/ops/speculative_round.h"
 #include "ninfer/ops/linear_add.h"
@@ -2780,6 +2781,9 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
                     full ? (prefill ? nvtx::Name::PrefillAttention : nvtx::Name::VerifyAttention)
                          : (prefill ? nvtx::Name::PrefillGdn : nvtx::Name::VerifyGdn),
                     full ? nvtx::Category::Attention : nvtx::Category::Gdn, layer);
+                NINFER_OP_PROF_T(prefill ? (full ? "stage.attn" : "stage.gdn")
+                                        : (full ? "stage.attn_dec" : "stage.gdn_dec"),
+                                ctx_.stream, x.ne[1]);
                 auto scope = work_.scope();
                 if (full) {
                     attn_mix(block, x, compact, ph, kv_only);
@@ -2793,6 +2797,7 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
                 nvtx::ScopedRange range(prefill ? nvtx::Name::PrefillPostMixer
                                                 : nvtx::Name::VerifyPostMixer,
                                         nvtx::Category::PostMixer, layer);
+                NINFER_OP_PROF_T(prefill ? "stage.mlp" : "stage.mlp_dec", ctx_.stream, x.ne[1]);
                 auto scope = work_.scope();
                 // The prefetch hint names pointers into the *next* layer's projection weights. It
                 // only helps when that layer runs next on this device, so it is dropped at the last

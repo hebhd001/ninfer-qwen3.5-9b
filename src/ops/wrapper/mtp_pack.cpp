@@ -55,18 +55,15 @@ void mtp_split_attn_in(const Tensor& attn_in, Tensor& q, Tensor& k, Tensor& gate
     require_bf16_contiguous_nonnull(v, op, "v");
     const std::int32_t tokens = attn_in.ne[1];
     if (tokens <= 0) { throw std::invalid_argument("mtp_split_attn_in: T must be positive"); }
-    require_shape(attn_in, 14336, tokens, op, "attn_in");
-    if (q.ne[0] != 256 || q.ne[1] != 24 || q.ne[2] != tokens || q.ne[3] != 1) {
-        throw std::invalid_argument("mtp_split_attn_in: invalid shape for q");
+    if (q.ne[0] != 256 || k.ne[0] != 256 || gate.ne[0] != 256 || v.ne[0] != 256 ||
+        q.ne[1] <= 0 || k.ne[1] <= 0 || gate.ne[1] != q.ne[1] || v.ne[1] != k.ne[1] ||
+        q.ne[2] != tokens || k.ne[2] != tokens || gate.ne[2] != tokens || v.ne[2] != tokens ||
+        q.ne[3] != 1 || k.ne[3] != 1 || gate.ne[3] != 1 || v.ne[3] != 1) {
+        throw std::invalid_argument("mtp_split_attn_in: invalid attention head geometry");
     }
-    if (k.ne[0] != 256 || k.ne[1] != 4 || k.ne[2] != tokens || k.ne[3] != 1) {
-        throw std::invalid_argument("mtp_split_attn_in: invalid shape for k");
-    }
-    if (gate.ne[0] != 256 || gate.ne[1] != 24 || gate.ne[2] != tokens || gate.ne[3] != 1) {
-        throw std::invalid_argument("mtp_split_attn_in: invalid shape for gate");
-    }
-    if (v.ne[0] != 256 || v.ne[1] != 4 || v.ne[2] != tokens || v.ne[3] != 1) {
-        throw std::invalid_argument("mtp_split_attn_in: invalid shape for v");
+    const std::int32_t total_rows = 2 * (q.ne[0] * q.ne[1] + k.ne[0] * k.ne[1]);
+    if (attn_in.ne[0] != total_rows || attn_in.ne[2] != 1 || attn_in.ne[3] != 1) {
+        throw std::invalid_argument("mtp_split_attn_in: invalid shape for attn_in");
     }
 
     detail::mtp_split_attn_in_launch(attn_in, q, k, gate, v, stream);

@@ -2,6 +2,7 @@
 #include "core/qtype.h"
 #include "core/weight.h"
 #include "ninfer/ops/linear.h"
+#include "ops/common/op_prof.h"
 #include "ninfer/ops/linear_add.h"
 #include "ninfer/ops/residual_add.h"
 
@@ -110,7 +111,9 @@ void validate_policy(LinearPolicy policy) {
 std::size_t grouped_integer_workspace_bytes(std::size_t a16, std::int32_t output_rows,
                                             std::int32_t input_rows, LinearPolicy policy,
                                             std::int32_t min_tokens, std::int32_t max_tokens) {
-    const bool integer_shape = output_rows == 5120 && (input_rows == 17408 || input_rows == 6144);
+    const bool integer_shape =
+        (output_rows == 5120 && (input_rows == 17408 || input_rows == 6144)) ||
+        (output_rows == 4096 && (input_rows == 12288 || input_rows == 4096));
     if (!allows_a8_int(policy) || !integer_shape) { return a16; }
     // See linear_swiglu: an interval the cuBLAS route takes any width of reserves for it from the
     // narrowest such width, on top of the integer routes it admits as well.
@@ -143,6 +146,29 @@ std::size_t linear_add_workspace_capacity_bytes(QType qtype, std::int32_t output
 
 namespace {
 
+// Unregistered RowSplit shapes (the 9B's `[4096,12288]` and `[4096,4096]`, for instance) run the
+// format's runtime-shape linear into a temporary BF16 plane and add it back.
+std::size_t generic_linear_add_route_bytes(QType qtype, std::int32_t output_rows,
+                                           std::int32_t input_rows, LinearPolicy policy,
+                                           std::int32_t min_tokens, std::int32_t max_tokens) {
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc(DType::BF16, {output_rows, max_tokens});
+    const std::size_t generic =
+        layout.peak_bytes(1) +
+        linear_workspace_capacity_bytes(qtype, output_rows, input_rows, LinearPolicy::A16Only,
+                                        min_tokens, max_tokens);
+    if (!allows_cublas_prefill(policy) ||
+        (qtype != QType::Q4_G64_FP16 && qtype != QType::Q5_G64_FP16)) {
+        return generic;
+    }
+    const auto* family = detail::cublas_linear_add_family(input_rows);
+    if (family == nullptr) { return generic; }
+    const std::int32_t first = detail::cublas_prefill_first_width(*family, min_tokens, max_tokens);
+    if (first == 0) { return generic; }
+    return std::max(generic, detail::w4_cublas_prefill_workspace_capacity_bytes(
+                                 output_rows, input_rows, first, max_tokens));
+}
+
 std::size_t linear_add_route_workspace_bytes(QType qtype, std::int32_t output_rows,
                                              std::int32_t input_rows, LinearPolicy policy,
                                              std::int32_t min_tokens, std::int32_t max_tokens) {
@@ -167,21 +193,53 @@ std::size_t linear_add_route_workspace_bytes(QType qtype, std::int32_t output_ro
         return 0;
     }
     if (qtype == QType::Q4_G64_FP16) {
+        if (output_rows != 5120 || (input_rows != 6144 && input_rows != 17408)) {
+            return generic_linear_add_route_bytes(qtype, output_rows, input_rows, policy,
+                                                  min_tokens, max_tokens);
+        }
         (void)detail::select_q4_linear_add(output_rows, input_rows, min_tokens);
         (void)detail::select_q4_linear_add(output_rows, input_rows, max_tokens);
         return grouped_integer_workspace_bytes(0, output_rows, input_rows, policy, min_tokens,
                                                max_tokens);
     }
     if (qtype == QType::Q8_G32_FP16) {
-        (void)detail::q8_linear_add_resolve_plan({output_rows, input_rows, input_rows, min_tokens});
-        (void)detail::q8_linear_add_resolve_plan({output_rows, input_rows, input_rows, max_tokens});
+        const bool registered = (output_rows == 2048 && (input_rows == 4096 || input_rows == 6144)) ||
+                                (output_rows == 5120 &&
+                                 (input_rows == 6144 || input_rows == 17408));
+        if (!registered) {
+            return generic_linear_add_route_bytes(qtype, output_rows, input_rows, policy,
+                                                  min_tokens, max_tokens);
+        }
+        (void)detail::q8_linear_add_resolve_plan({output_rows, input_rows, input_rows,
+                                                  min_tokens});
+        (void)detail::q8_linear_add_resolve_plan({output_rows, input_rows, input_rows,
+                                                  max_tokens});
         return 0;
     }
     if (qtype == QType::Q5_G64_FP16) {
-        return grouped_integer_workspace_bytes(
-            detail::q5_linear_add_capacity_workspace_bytes(output_rows, input_rows, input_rows,
-                                                           min_tokens, max_tokens),
-            output_rows, input_rows, policy, min_tokens, max_tokens);
+        const bool registered =
+            (output_rows == 5120 && (input_rows == 6144 || input_rows == 17408)) ||
+            (output_rows == 4096 && (input_rows == 12288 || input_rows == 4096));
+        if (!registered) {
+            return generic_linear_add_route_bytes(qtype, output_rows, input_rows, policy,
+                                                  min_tokens, max_tokens);
+        }
+        std::size_t bytes = detail::q5_linear_add_capacity_workspace_bytes(
+            output_rows, input_rows, input_rows, min_tokens, max_tokens);
+        bytes = grouped_integer_workspace_bytes(bytes, output_rows, input_rows, policy,
+                                                min_tokens, max_tokens);
+        if (allows_cublas_prefill(policy) && output_rows == 4096) {
+            const auto* family             = detail::cublas_linear_add_family(input_rows);
+            const std::int32_t first_width =
+                family == nullptr
+                    ? 0
+                    : detail::cublas_prefill_first_width(*family, min_tokens, max_tokens);
+            if (first_width != 0) {
+                bytes = std::max(bytes, detail::w4_cublas_prefill_workspace_capacity_bytes(
+                                            output_rows, input_rows, first_width, max_tokens));
+            }
+        }
+        return bytes;
     }
     if (qtype == QType::NVFP4) {
         const bool supported = (output_rows == detail::Nvfp4N5120K6144::kOutputRows &&
@@ -230,6 +288,8 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, Workspac
 
 void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPolicy policy,
                 WorkspaceArena& ws, cudaStream_t stream, const void* vector_input) {
+    NINFER_OP_PROF_T4("linear_add", stream, x.ne[1], w.k, w.n, static_cast<long long>(w.qtype));
+    NINFER_SYNC_PROBE("linear_add", stream);
     validate_policy(policy);
     const std::int32_t t = x.ne[1];
     if (t <= 0) { throw std::invalid_argument("linear_add: T must be positive"); }
@@ -252,7 +312,7 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
     const auto* cublas_family = detail::cublas_linear_add_family(w.k);
     const bool int8_prompt    = allows_cublas_prefill(policy) && cublas_family != nullptr &&
                                 (w.qtype == QType::Q4_G64_FP16 || w.qtype == QType::Q5_G64_FP16) &&
-                                w.n == 5120 && detail::cublas_prefill_takes(*cublas_family, t) &&
+                                detail::cublas_prefill_takes(*cublas_family, t) &&
                                 detail::w4_cublas_prefill_supported(w, t);
     if (policy != LinearPolicy::AllowNvfp4Int8 && detail::sm70::covers(w, t, Product::Add) &&
         (!int8_prompt || detail::sm70::precedes_int8_prompts())) {
@@ -293,17 +353,34 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
         return;
     }
 
+    const auto generic_projection = [&]() {
+        auto scope       = ws.scope();
+        Tensor projected = ws.alloc(DType::BF16, {w.n, t});
+        linear(x, w, projected, LinearPolicy::A16Only, ws, stream);
+        residual_add(projected, residual_out, stream);
+    };
+
     if (w.qtype == QType::Q4_G64_FP16) {
         require_q4(w);
+        const bool supported_shape = w.n == 5120 && (w.k == 6144 || w.k == 17408);
+        if (int8_prompt) {
+            if (!aligned_to(x.data, 16) || !aligned_to(residual_out.data, 16) ||
+                !aligned_to(w.qdata, 16) || !aligned_to(w.scales, 16)) {
+                throw std::invalid_argument(
+                    "linear_add: Q4 requires 16-byte x/residual/code/scale alignment");
+            }
+            detail::w4_cublas_add_launch(x, w, residual_out, ws, stream);
+            return;
+        }
+        if (!supported_shape) {
+            generic_projection();
+            return;
+        }
         const auto launch = detail::select_q4_linear_add(w.n, w.k, t);
         if (!aligned_to(x.data, 16) || !aligned_to(residual_out.data, 16) ||
             !aligned_to(w.qdata, 16) || !aligned_to(w.scales, 16)) {
             throw std::invalid_argument(
                 "linear_add: Q4 requires 16-byte x/residual/code/scale alignment");
-        }
-        if (int8_prompt) {
-            detail::w4_cublas_add_launch(x, w, residual_out, ws, stream);
-            return;
         }
         if (allows_a8_int(policy) && detail::a8_add_supported(w, t)) {
             detail::a8_add_launch(x, w, residual_out, ws, stream);
@@ -315,16 +392,27 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
 
     if (w.qtype == QType::Q5_G64_FP16) {
         require_q5(w);
-        const bool supported_shape = (w.n == 5120 && w.k == 17408) || (w.n == 5120 && w.k == 6144);
-        if (!supported_shape) { throw std::invalid_argument("linear_add: unsupported Q5 shape"); }
+        const bool supported_shape =
+            (w.n == 5120 && (w.k == 17408 || w.k == 6144)) ||
+            (w.n == 4096 && (w.k == 12288 || w.k == 4096));
+        if (int8_prompt) {
+            if (!aligned_to(x.data, 16) || !aligned_to(residual_out.data, 16) ||
+                !aligned_to(w.qdata, 16) || !aligned_to(w.qhigh, 16) ||
+                !aligned_to(w.scales, 16)) {
+                throw std::invalid_argument(
+                    "linear_add: Q5 requires 16-byte x/residual/code/high/scale alignment");
+            }
+            detail::w4_cublas_add_launch(x, w, residual_out, ws, stream);
+            return;
+        }
+        if (!supported_shape) {
+            generic_projection();
+            return;
+        }
         if (!aligned_to(x.data, 16) || !aligned_to(residual_out.data, 16) ||
             !aligned_to(w.qdata, 16) || !aligned_to(w.qhigh, 16) || !aligned_to(w.scales, 16)) {
             throw std::invalid_argument(
                 "linear_add: Q5 requires 16-byte x/residual/code/high/scale alignment");
-        }
-        if (int8_prompt) {
-            detail::w4_cublas_add_launch(x, w, residual_out, ws, stream);
-            return;
         }
         if (allows_a8_int(policy) && detail::a8_add_supported(w, t)) {
             detail::a8_add_launch(x, w, residual_out, ws, stream);
@@ -337,7 +425,8 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
     if (w.qtype == QType::Q8_G32_FP16) {
         require_q8(w);
         if (!detail::q8_linear_add_admits({w.n, w.k, w.padded_shape[1], t})) {
-            throw std::invalid_argument("linear_add: unsupported Q8 shape");
+            generic_projection();
+            return;
         }
         if (!aligned_to(x.data, 16) || !aligned_to(residual_out.data, 16) ||
             !aligned_to(w.qdata, 16) || !aligned_to(w.scales, 16)) {

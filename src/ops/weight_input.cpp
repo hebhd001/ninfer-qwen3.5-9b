@@ -179,10 +179,15 @@ ProjectionWeights input_projection(std::span<const WeightInput, 4> inputs, bool 
     const auto& third  = matrix(inputs[2]);
     const auto& fourth = matrix(inputs[3]);
     const bool dense =
-        attention ? q == std::vector<std::uint64_t>{6144, 5120} &&
-                        k == std::vector<std::uint64_t>{1024, 5120} && third == q && fourth == k
-                  : q == std::vector<std::uint64_t>{2048, 5120} && k == q &&
-                        third == std::vector<std::uint64_t>{6144, 5120} && fourth == third;
+        attention
+            ? (q == std::vector<std::uint64_t>{6144, 5120} &&
+                       k == std::vector<std::uint64_t>{1024, 5120} && third == q && fourth == k) ||
+                  (q == std::vector<std::uint64_t>{4096, 4096} &&
+                       k == std::vector<std::uint64_t>{1024, 4096} && third == q && fourth == k)
+            : (q == std::vector<std::uint64_t>{2048, 5120} && k == q &&
+                   third == std::vector<std::uint64_t>{6144, 5120} && fourth == third) ||
+                  (q == std::vector<std::uint64_t>{2048, 4096} && k == q &&
+                       third == std::vector<std::uint64_t>{4096, 4096} && fourth == third);
     const bool moe =
         attention ? q == std::vector<std::uint64_t>{4096, 2048} &&
                         k == std::vector<std::uint64_t>{512, 2048} && third == q && fourth == k
@@ -259,7 +264,8 @@ SingleProjectionWeight prepare_attn_input_proj_weights(const WeightInput& query,
                                                        const WeightInput& value) {
     const auto& q = matrix(query);
     require((q == std::vector<std::uint64_t>{4096, 2048} ||
-             q == std::vector<std::uint64_t>{4096, 5120}) &&
+             q == std::vector<std::uint64_t>{4096, 5120} ||
+             q == std::vector<std::uint64_t>{4096, 4096}) &&
                 matrix(key) == std::vector<std::uint64_t>{1024, q[1]} &&
                 matrix(value) == matrix(key),
             "QKV input projection: unsupported logical geometry");
@@ -286,7 +292,8 @@ ProjectionWeights prepare_gdn_input_proj_weights(const WeightInput& query, const
 ProjectionWeights prepare_gdn_gating_proj_weights(const WeightInput& a, const WeightInput& b) {
     const auto& shape = matrix(a);
     require(shape == matrix(b) && (shape == std::vector<std::uint64_t>{48, 5120} ||
-                                   shape == std::vector<std::uint64_t>{32, 2048}),
+                                   shape == std::vector<std::uint64_t>{32, 2048} ||
+                                   shape == std::vector<std::uint64_t>{32, 4096}),
             "GDN control: unsupported A/B geometry");
     const std::array inputs{a, b};
     if (contiguous(concatenate_rows(inputs))) {
@@ -294,7 +301,8 @@ ProjectionWeights prepare_gdn_gating_proj_weights(const WeightInput& a, const We
         require(result.weight.qtype == QType::BF16, "GDN control requires BF16 weights");
         return result;
     }
-    require(shape[0] == 48, "GDN control: this geometry requires a combined parent");
+    require(shape[0] == 48 || shape[1] == 4096,
+            "GDN control: this geometry requires a combined parent");
     const auto first  = prepare_linear_weight(a);
     const auto second = prepare_linear_weight(b);
     require(first.weight.qtype == QType::BF16 && second.weight.qtype == QType::BF16,

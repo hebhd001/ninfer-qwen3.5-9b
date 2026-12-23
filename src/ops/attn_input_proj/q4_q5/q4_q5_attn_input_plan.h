@@ -56,6 +56,9 @@ void q4_q5_attn_input_dispatch(const Tensor& x, const Weight& query_key_weight,
                                                  std::int32_t tokens);
 [[nodiscard]] std::size_t q4_q5_attn_input_a8_workspace_capacity_bytes(std::int32_t min_tokens,
                                                                        std::int32_t max_tokens);
+[[nodiscard]] std::size_t q4_q5_attn_input_a8_workspace_capacity_bytes_for(std::int32_t input_rows,
+                                                                           std::int32_t min_tokens,
+                                                                           std::int32_t max_tokens);
 void q4_q5_attn_input_a8_launch(const Tensor& x, const Weight& query_key, const Weight& gate_value,
                                 Tensor& q, Tensor& gate, Tensor& k, Tensor& v,
                                 WorkspaceArena& workspace, cudaStream_t stream);

@@ -28,39 +28,41 @@ namespace a8 = rowsplit_a8;
 constexpr std::int32_t kRows      = 5120;
 constexpr std::int32_t kDownCols  = 17408;
 constexpr std::int32_t kMixerCols = 6144;
+constexpr std::int32_t kNineB     = 4096;
+constexpr std::int32_t kNineBDown = 12288;
 
 using Rows = a8::ContiguousRows<1>;
 
-template <class Codec, std::int32_t kCols, int NT>
+template <std::int32_t kRowsT, class Codec, std::int32_t kCols, int NT>
 void launch(const Tensor& x, const Weight& down, Tensor& residual, std::int32_t tokens,
             std::int8_t* codes, __half* scales, cudaStream_t stream) {
     constexpr int BN = a8::kWarpsN * NT * 8;
-    a8::quantize_activations<kCols, BN><<<tokens, 128, 0, stream>>>(
+    a8::quantize_activations<kCols, BN><<<a8::padded_tokens(tokens), 128, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x.data), tokens, codes, scales);
     CUDA_CHECK(cudaGetLastError());
 
-    const dim3 grid(kRows / Rows::kRowsPerBlock, a8::padded_tokens(tokens) / BN);
+    const dim3 grid(kRowsT / Rows::kRowsPerBlock, a8::padded_tokens(tokens) / BN);
     a8::launch_a8_mma<Codec, kCols, 1, NT, Rows, a8::ResidualAddEpilogue>(
         grid, stream, static_cast<const std::uint8_t*>(down.qdata),
         static_cast<const std::uint8_t*>(down.qhigh), static_cast<const __half*>(down.scales),
         codes, scales, tokens, Rows{0},
-        a8::ResidualAddEpilogue{reinterpret_cast<__nv_bfloat16*>(residual.data), kRows},
+        a8::ResidualAddEpilogue{reinterpret_cast<__nv_bfloat16*>(residual.data), kRowsT},
         row_split_panel_shift(down.layout));
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <class Codec, std::int32_t kCols>
+template <std::int32_t kRowsT, class Codec, std::int32_t kCols>
 void launch_for_tile(const Tensor& x, const Weight& down, Tensor& residual, std::int32_t tokens,
                      std::int8_t* codes, __half* scales, cudaStream_t stream) {
     switch (a8::token_tile(a8::padded_tokens(tokens), 512)) {
     case 512:
-        launch<Codec, kCols, 16>(x, down, residual, tokens, codes, scales, stream);
+        launch<kRowsT, Codec, kCols, 16>(x, down, residual, tokens, codes, scales, stream);
         return;
     case 256:
-        launch<Codec, kCols, 8>(x, down, residual, tokens, codes, scales, stream);
+        launch<kRowsT, Codec, kCols, 8>(x, down, residual, tokens, codes, scales, stream);
         return;
     default:
-        launch<Codec, kCols, 4>(x, down, residual, tokens, codes, scales, stream);
+        launch<kRowsT, Codec, kCols, 4>(x, down, residual, tokens, codes, scales, stream);
         return;
     }
 }
@@ -68,10 +70,19 @@ void launch_for_tile(const Tensor& x, const Weight& down, Tensor& residual, std:
 template <class Codec>
 void launch_for_cols(const Tensor& x, const Weight& down, Tensor& residual, std::int32_t tokens,
                      std::int8_t* codes, __half* scales, cudaStream_t stream) {
+    if (down.n == kNineB) {
+        if (down.k == kNineBDown) {
+            launch_for_tile<kNineB, Codec, kNineBDown>(x, down, residual, tokens, codes, scales,
+                                                       stream);
+        } else {
+            launch_for_tile<kNineB, Codec, kNineB>(x, down, residual, tokens, codes, scales, stream);
+        }
+        return;
+    }
     if (down.k == kDownCols) {
-        launch_for_tile<Codec, kDownCols>(x, down, residual, tokens, codes, scales, stream);
+        launch_for_tile<kRows, Codec, kDownCols>(x, down, residual, tokens, codes, scales, stream);
     } else {
-        launch_for_tile<Codec, kMixerCols>(x, down, residual, tokens, codes, scales, stream);
+        launch_for_tile<kRows, Codec, kMixerCols>(x, down, residual, tokens, codes, scales, stream);
     }
 }
 
@@ -82,8 +93,10 @@ bool a8_add_tokens_supported(std::int32_t tokens) { return a8::tokens_supported(
 bool a8_add_supported(const Weight& down, std::int32_t tokens) {
     const bool q5 = down.qtype == QType::Q5_G64_FP16;
     if (!q5 && down.qtype != QType::Q4_G64_FP16) { return false; }
-    return is_row_split(down.layout) && down.n == kRows &&
-           (down.k == kDownCols || down.k == kMixerCols) && down.group == a8::kGroup &&
+    const bool shape =
+        (down.n == kRows && (down.k == kDownCols || down.k == kMixerCols)) ||
+        (down.n == kNineB && (down.k == kNineBDown || down.k == kNineB));
+    return is_row_split(down.layout) && shape && down.group == a8::kGroup &&
            down.qdata != nullptr && (!q5 || down.qhigh != nullptr) && down.scales != nullptr &&
            a8::tokens_supported(tokens);
 }
@@ -93,7 +106,8 @@ std::size_t a8_add_workspace_capacity_bytes(std::int32_t input_rows, std::int32_
     if (min_tokens <= 0 || max_tokens < min_tokens) {
         throw std::invalid_argument("a8 add workspace: invalid token interval");
     }
-    if (input_rows != kDownCols && input_rows != kMixerCols) {
+    if (input_rows != kDownCols && input_rows != kMixerCols && input_rows != kNineBDown &&
+        input_rows != kNineB) {
         throw std::invalid_argument("a8 add workspace: unregistered input width");
     }
     return a8::padded_activation_workspace_bytes(input_rows, max_tokens);

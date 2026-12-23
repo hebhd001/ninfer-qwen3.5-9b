@@ -324,9 +324,13 @@ public:
                                          [&] { return ops::prepare_linear_swiglu_weight(gate, up); }),
                             rotated_linear(w.down)};
         integer_route(out.gate_up, QType::Q4_G64_FP16, 34816, 5120);
+        // Qwen3.5-9B's dense FFN (hidden 4096, intermediate 12288).
+        integer_route(out.gate_up, QType::Q4_G64_FP16, 24576, 4096);
         // The Q4 down projection (Q4 imatrix recipes) reaches the same A8 add route as Q5.
         integer_route(out.down, QType::Q4_G64_FP16, 5120, 17408);
         integer_route(out.down, QType::Q5_G64_FP16, 5120, 17408);
+        integer_route(out.down, QType::Q4_G64_FP16, 4096, 12288);
+        integer_route(out.down, QType::Q5_G64_FP16, 4096, 12288);
         integer_route(out.gate_up, QType::T2_G128_FP16, 34816, 5120);
         integer_route(out.down, QType::T2_G128_FP16, 5120, 17408);
         nvfp4_w4a16_route(out.gate_up, 34816, 5120);
@@ -467,12 +471,15 @@ public:
     void attention_routes(LinearParameters& output, ops::ProjectionWeights& projection) const {
         integer_route(output, QType::Q4_G64_FP16, 5120, 6144);
         integer_route(output, QType::Q5_G64_FP16, 5120, 6144);
+        integer_route(output, QType::Q4_G64_FP16, 4096, 4096);
+        integer_route(output, QType::Q5_G64_FP16, 4096, 4096);
         t2_share_route(output, 5120, 6144);
         nvfp4_w4a16_route(output, 5120, 6144);
         nvfp4_int8_route(output, 5120, 6144);
         nvfp4_w4a16_route_single(projection, 14336, 5120);
         nvfp4_int8_route_single(projection, 14336, 5120);
         integer_route_pair(projection, QType::Q4_G64_FP16, 7168, QType::Q5_G64_FP16, 7168, 5120);
+        integer_route_pair(projection, QType::Q4_G64_FP16, 5120, QType::Q5_G64_FP16, 5120, 4096);
         integer_route_pair(projection, QType::T2_G128_FP16, 7168, QType::T2_G128_FP16, 7168, 5120);
         t2_parts_route(projection, 5120);
     }
@@ -480,12 +487,15 @@ public:
     void gdn_routes(LinearParameters& output, ops::ProjectionWeights& projection) const {
         integer_route(output, QType::Q4_G64_FP16, 5120, 6144);
         integer_route(output, QType::Q5_G64_FP16, 5120, 6144);
+        integer_route(output, QType::Q4_G64_FP16, 4096, 4096);
+        integer_route(output, QType::Q5_G64_FP16, 4096, 4096);
         t2_share_route(output, 5120, 6144);
         nvfp4_w4a16_route(output, 5120, 6144);
         nvfp4_int8_route(output, 5120, 6144);
         nvfp4_w4a16_route_single(projection, 16384, 5120);
         nvfp4_int8_route_single(projection, 16384, 5120);
         integer_route_pair(projection, QType::Q4_G64_FP16, 4096, QType::Q5_G64_FP16, 12288, 5120);
+        integer_route_pair(projection, QType::Q4_G64_FP16, 4096, QType::Q5_G64_FP16, 8192, 4096);
         integer_route_pair(projection, QType::T2_G128_FP16, 4096, QType::T2_G128_FP16, 12288, 5120);
         t2_parts_route(projection, 5120);
     }

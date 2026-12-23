@@ -1,6 +1,7 @@
 #include "core/weight.h"
 #include "core/weight_view.h"
 #include "ninfer/ops/gdn_input_proj.h"
+#include "ops/common/op_prof.h"
 #include "ninfer/ops/batch_rows.h"
 
 #include "core/device_launch.h"
@@ -8,6 +9,7 @@
 #include "core/qtype.h"
 #include "ninfer/ops/linear.h"
 #include "ops/linear/gguf/gguf_linear.h"
+#include "ops/linear/row_split_view.h"
 #include "ops/linear/part_projection.h"
 #include "ops/linear/sm70/sm70_dequantize.h"
 #include "ops/linear/sm70/sm70_gemm.h"
@@ -268,7 +270,8 @@ void require_record_capacity_domain(std::int32_t batch_size, std::int32_t min_wi
     }
 }
 
-void require_rowsplit(const Weight& weight, QType qtype, std::int32_t rows, const char* label) {
+void require_rowsplit(const Weight& weight, QType qtype, std::int32_t rows,
+                      std::int32_t hidden, const char* label) {
     const bool no_high   = weight.qhigh == nullptr && weight.high_plane_bytes == 0;
     const bool q4_planes = qtype != QType::Q4_G64_FP16 || no_high;
     const bool t2_planes = qtype != QType::T2_G128_FP16 || no_high;
@@ -279,9 +282,9 @@ void require_rowsplit(const Weight& weight, QType qtype, std::int32_t rows, cons
     if (weight.qtype != qtype || !is_row_split(weight.layout) ||
         weight.scale_dtype != DType::FP16 ||
         weight.group_size != static_cast<std::uint32_t>(group) || weight.group != group ||
-        !t2_planes || weight.ndim != 2 || weight.n != rows || weight.k != 5120 ||
-        weight.shape[0] != rows || weight.shape[1] != 5120 || weight.padded_shape[0] != rows ||
-        weight.padded_shape[1] != 5120 || !q4_planes || !q5_planes ||
+        !t2_planes || weight.ndim != 2 || weight.n != rows || weight.k != hidden ||
+        weight.shape[0] != rows || weight.shape[1] != hidden || weight.padded_shape[0] != rows ||
+        weight.padded_shape[1] != hidden || !q4_planes || !q5_planes ||
         !aligned_to(weight.qdata, 16) || !aligned_to(weight.scales, 4) ||
         (qtype == QType::Q5_G64_FP16 && !aligned_to(weight.qhigh, 16))) {
         throw std::invalid_argument(std::string("gdn_input_proj: invalid ") + label);
@@ -896,22 +899,94 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
 
 namespace {
 
-// Shared shape checks for the split form, which both overloads owe their callers.
-void require_split_profile(const Tensor& x, const Weight& qk_weight, const Weight& value_z_weight,
-                           Tensor& qkv, Tensor& z) {
-    constexpr std::int32_t kHidden     = 5120;
-    constexpr std::int32_t kQkRows     = 4096;
-    constexpr std::int32_t kValueRows  = 6144;
-    constexpr std::int32_t kZRows      = 6144;
-    constexpr std::int32_t kQkvRows    = kQkRows + kValueRows;
-    constexpr std::int32_t kParentRows = kValueRows + kZRows;
-    const std::int32_t cols            = x.ne[1];
+// Shared shape checks for the split form, which both overloads owe their callers. The partition is
+// derived from the operands: q/k share the qk parent and value/z share the value/z parent, so
+// qkv rows = qk rows + value rows and value/z rows = value rows + z rows. The dense Qwen3.5-27B
+// (5120 hidden) and Qwen3.5-9B (4096 hidden) profiles are admitted.
+struct SplitGdnGeometry {
+    std::int32_t hidden     = 0;
+    std::int32_t columns    = 0;
+    std::int32_t qk_rows    = 0;
+    std::int32_t value_rows = 0;
+    std::int32_t z_rows     = 0;
+    std::int32_t qkv_rows   = 0;
+    std::int32_t vz_rows    = 0;
+};
+
+bool split_gdn_is_27b(const SplitGdnGeometry& geometry) {
+    return geometry.hidden == 5120 && geometry.qk_rows == 4096 && geometry.value_rows == 6144 &&
+           geometry.z_rows == 6144;
+}
+
+bool split_gdn_is_9b(const SplitGdnGeometry& geometry) {
+    return geometry.hidden == 4096 && geometry.qk_rows == 4096 && geometry.value_rows == 4096 &&
+           geometry.z_rows == 4096;
+}
+
+SplitGdnGeometry require_split_profile(const Tensor& x, const Weight& qk_weight,
+                                       const Weight& value_z_weight, Tensor& qkv, Tensor& z) {
+    const std::int32_t cols = x.ne[1];
     if (cols <= 0) { throw std::invalid_argument("gdn_input_proj: T must be positive"); }
-    require_matrix(x, kHidden, cols, "x");
-    require_matrix(qkv, kQkvRows, cols, "qkv");
-    require_matrix(z, kZRows, cols, "z");
-    require_rowsplit(qk_weight, QType::Q4_G64_FP16, kQkRows, "qk weight");
-    require_rowsplit(value_z_weight, QType::Q5_G64_FP16, kParentRows, "value/z weight");
+    const std::int32_t hidden = x.ne[0];
+    require_matrix(x, hidden, cols, "x");
+    const std::int32_t qk_rows    = qk_weight.n;
+    const std::int32_t value_rows = qkv.ne[0] - qk_rows;
+    const std::int32_t z_rows     = z.ne[0];
+    if (qk_rows <= 0 || value_rows <= 0 || z_rows <= 0 ||
+        value_z_weight.n != value_rows + z_rows) {
+        throw std::invalid_argument("gdn_input_proj: invalid q/k/v and z partition");
+    }
+    const std::int32_t qkv_rows = qk_rows + value_rows;
+    const std::int32_t vz_rows  = value_rows + z_rows;
+    require_matrix(qkv, qkv_rows, cols, "qkv");
+    require_matrix(z, z_rows, cols, "z");
+    require_rowsplit(qk_weight, QType::Q4_G64_FP16, qk_rows, hidden, "qk weight");
+    require_rowsplit(value_z_weight, QType::Q5_G64_FP16, vz_rows, hidden, "value/z weight");
+    const SplitGdnGeometry geometry{hidden, cols,     qk_rows, value_rows,
+                                    z_rows, qkv_rows, vz_rows};
+    if (!split_gdn_is_27b(geometry) && !split_gdn_is_9b(geometry)) {
+        throw std::invalid_argument("gdn_input_proj: unsupported model geometry");
+    }
+    return geometry;
+}
+
+// The generic Q4/Q5 two-parent route: the parents run through the registered row-split linears
+// into workspace planes (row views for the value and z parts of the value/z parent), and the q/k
+// and value planes are assembled into the caller's [qkv_rows, T] qkv with two strided copies. The
+// tensors are column-major: each column holds its rows contiguously, so a plane's copy is a 2-D
+// copy whose width is the plane's rows in bytes and whose height is the column count.
+void q4_q5_generic_two_parent_project(const Tensor& x, const Weight& qk_weight,
+                                      const Weight& value_z_weight,
+                                      const SplitGdnGeometry& geometry, Tensor& qkv, Tensor& z,
+                                      LinearPolicy policy, WorkspaceArena& workspace,
+                                      cudaStream_t stream) {
+    constexpr std::size_t kBytes = sizeof(std::uint16_t);
+    const std::int32_t cols      = geometry.columns;
+    auto scope                   = workspace.scope();
+    Tensor qk_plane    = workspace.alloc(DType::BF16, {geometry.qk_rows, cols});
+    Tensor value_plane = workspace.alloc(DType::BF16, {geometry.value_rows, cols});
+    linear(x, qk_weight, qk_plane, policy, workspace, stream);
+    linear(x, detail::row_split_row_view(value_z_weight, 0, geometry.value_rows), value_plane,
+           policy, workspace, stream);
+    linear(x, detail::row_split_row_view(value_z_weight, geometry.value_rows, geometry.z_rows), z,
+           policy, workspace, stream);
+    auto* destination = static_cast<std::uint8_t*>(qkv.data);
+    CUDA_CHECK(cudaMemcpy2DAsync(destination, geometry.qkv_rows * kBytes, qk_plane.data,
+                                 geometry.qk_rows * kBytes, geometry.qk_rows * kBytes,
+                                 static_cast<std::size_t>(cols), cudaMemcpyDeviceToDevice,
+                                 stream));
+    CUDA_CHECK(cudaMemcpy2DAsync(destination + geometry.qk_rows * kBytes,
+                                 geometry.qkv_rows * kBytes, value_plane.data,
+                                 geometry.value_rows * kBytes, geometry.value_rows * kBytes,
+                                 static_cast<std::size_t>(cols), cudaMemcpyDeviceToDevice,
+                                 stream));
+}
+
+std::size_t split_gdn_fallback_bytes(const SplitGdnGeometry& geometry, std::int32_t columns) {
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc(DType::BF16, {geometry.qk_rows, columns});
+    (void)layout.alloc(DType::BF16, {geometry.value_rows, columns});
+    return layout.peak_bytes(1);
 }
 
 bool t2_two_parent(const Weight& qk_weight, const Weight& value_z_weight) {
@@ -938,8 +1013,9 @@ void t2_two_parent_project(const Tensor& x, const Weight& qk_weight, const Weigh
     require_matrix(x, 5120, cols, "x");
     require_matrix(qkv, kQkvRows, cols, "qkv");
     require_matrix(z, kZRows, cols, "z");
-    require_rowsplit(qk_weight, QType::T2_G128_FP16, kQkRows, "qk weight");
-    require_rowsplit(value_z_weight, QType::T2_G128_FP16, kValueRows + kZRows, "value/z weight");
+    require_rowsplit(qk_weight, QType::T2_G128_FP16, kQkRows, 5120, "qk weight");
+    require_rowsplit(value_z_weight, QType::T2_G128_FP16, kValueRows + kZRows, 5120,
+                     "value/z weight");
     if (sm70_takes(x, qk_weight, &value_z_weight)) {
         sm70_project_gdn(x, qk_weight, &value_z_weight, qkv, z, policy, workspace, stream);
         return;
@@ -997,13 +1073,16 @@ std::size_t t2_two_parent_projection_bytes(std::int32_t min_columns, std::int32_
 void gdn_input_proj(const Tensor& x, const Weight& qk_weight, const Weight& value_z_weight,
                     Tensor& qkv, Tensor& z, LinearPolicy policy, WorkspaceArena& workspace,
                     cudaStream_t stream) {
+    NINFER_OP_PROF_T3("gdn_input_proj", stream, x.ne[1], qk_weight.k, qk_weight.n);
+    NINFER_SYNC_PROBE("gdn_input_proj", stream);
     validate_policy(policy);
     if (t2_two_parent(qk_weight, value_z_weight)) {
         if (x.ne[1] <= 0) { throw std::invalid_argument("gdn_input_proj: T must be positive"); }
         t2_two_parent_project(x, qk_weight, value_z_weight, qkv, z, policy, workspace, stream);
         return;
     }
-    require_split_profile(x, qk_weight, value_z_weight, qkv, z);
+    const SplitGdnGeometry geometry = require_split_profile(x, qk_weight, value_z_weight, qkv, z);
+    const bool is_27b               = split_gdn_is_27b(geometry);
     const bool fp16         = sm70_takes(x, qk_weight, &value_z_weight);
     const auto project_fp16 = [&] {
         sm70_project_gdn(x, qk_weight, &value_z_weight, qkv, z, policy, workspace, stream);
@@ -1036,12 +1115,17 @@ void gdn_input_proj(const Tensor& x, const Weight& qk_weight, const Weight& valu
         project_fp16();
         return;
     }
-    if (allows_a8_int(policy) &&
+    if ((is_27b || split_gdn_is_9b(geometry)) && allows_a8_int(policy) &&
         detail::q4_q5_gdn_input_a8_supported(qk_weight, value_z_weight, x.ne[1])) {
         detail::q4_q5_gdn_input_a8_launch(x, qk_weight, value_z_weight, qkv, z, workspace, stream);
         return;
     }
-    detail::q4_q5_gdn_input_dispatch(x, qk_weight, value_z_weight, qkv, z, stream);
+    if (is_27b) {
+        detail::q4_q5_gdn_input_dispatch(x, qk_weight, value_z_weight, qkv, z, stream);
+        return;
+    }
+    q4_q5_generic_two_parent_project(x, qk_weight, value_z_weight, geometry, qkv, z, policy,
+                                     workspace, stream);
 }
 
 std::size_t gdn_input_proj_split_workspace_capacity_bytes(
@@ -1062,7 +1146,24 @@ std::size_t gdn_input_proj_split_workspace_capacity_bytes(
     const bool registered = qk_qtype == QType::Q4_G64_FP16 && qk_rows == 4096 &&
                             value_z_qtype == QType::Q5_G64_FP16 && value_z_rows == 12288 &&
                             input_rows == 5120;
+    const bool registered_9b = qk_qtype == QType::Q4_G64_FP16 && qk_rows == 4096 &&
+                               value_z_qtype == QType::Q5_G64_FP16 && value_z_rows == 8192 &&
+                               input_rows == 4096;
     const auto routes = [&](std::int32_t lo, std::int32_t hi) -> std::size_t {
+        if (registered_9b) {
+            const SplitGdnGeometry geometry{4096, hi, 4096, 4096, 4096, 8192, 8192};
+            std::size_t bytes = split_gdn_fallback_bytes(geometry, hi);
+            if (allows_a8_int(policy)) {
+                bytes = std::max(bytes, detail::q4_q5_gdn_input_a8_workspace_capacity_bytes_for(
+                                            input_rows, lo, hi));
+            }
+            if (allows_cublas_prefill(policy)) {
+                bytes = std::max(bytes,
+                                 detail::w4_cublas_projection_workspace_capacity_bytes(
+                                     std::max(qk_rows, value_z_rows), input_rows, lo, hi));
+            }
+            return bytes;
+        }
         if (!allows_a8_int(policy) || !registered) { return 0; }
         const std::size_t a8 = detail::q4_q5_gdn_input_a8_workspace_capacity_bytes(lo, hi);
         const std::int32_t first =
@@ -1075,6 +1176,11 @@ std::size_t gdn_input_proj_split_workspace_capacity_bytes(
         }
         return a8;
     };
+    if (registered_9b) {
+        return sm70_projection_bytes(qk_qtype, value_z_qtype,
+                                     std::max(qk_rows, value_z_rows), input_rows, min_tokens,
+                                     max_tokens, policy, routes);
+    }
     const std::size_t bytes =
         sm70_projection_bytes(qk_qtype, value_z_qtype, std::max(qk_rows, value_z_rows), input_rows,
                               min_tokens, max_tokens, policy, routes);
@@ -1086,22 +1192,15 @@ std::size_t gdn_input_proj_split_workspace_capacity_bytes(
 
 void gdn_input_proj(const Tensor& x, const Weight& qk_weight, const Weight& value_z_weight,
                     Tensor& qkv, Tensor& z, cudaStream_t stream) {
-    constexpr std::int32_t kHidden     = 5120;
-    constexpr std::int32_t kQkRows     = 4096;
-    constexpr std::int32_t kValueRows  = 6144;
-    constexpr std::int32_t kZRows      = 6144;
-    constexpr std::int32_t kQkvRows    = kQkRows + kValueRows;
-    constexpr std::int32_t kParentRows = kValueRows + kZRows;
-    const std::int32_t cols            = x.ne[1];
+    const std::int32_t cols = x.ne[1];
     if (cols <= 0) { throw std::invalid_argument("gdn_input_proj: T must be positive"); }
-    require_matrix(x, kHidden, cols, "x");
-    require_matrix(qkv, kQkvRows, cols, "qkv");
-    require_matrix(z, kZRows, cols, "z");
     if (t2_two_parent(qk_weight, value_z_weight)) {
         throw std::invalid_argument("gdn_input_proj: the T2 pair needs the workspace overload");
     }
-    require_rowsplit(qk_weight, QType::Q4_G64_FP16, kQkRows, "qk weight");
-    require_rowsplit(value_z_weight, QType::Q5_G64_FP16, kParentRows, "value/z weight");
+    const SplitGdnGeometry geometry = require_split_profile(x, qk_weight, value_z_weight, qkv, z);
+    if (!split_gdn_is_27b(geometry)) {
+        throw std::invalid_argument("gdn_input_proj: this profile needs the workspace overload");
+    }
 
     detail::q4_q5_gdn_input_dispatch(x, qk_weight, value_z_weight, qkv, z, stream);
 }
@@ -1251,6 +1350,61 @@ std::size_t gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
                                    min_width, max_width, composed, routes);
 }
 
+// The Qwen3.5-9B (4096 hidden, 8192 channels) composed conv scratch: the projected plane over the
+// batch's aggregate columns, the generic projection's two workspace planes, and the sm_70 FP16
+// route's buffers where a Turing or older device takes it.
+std::size_t split_9b_snapshot_capacity(std::int32_t batch_size, std::int32_t min_width,
+                                       std::int32_t max_width, LinearPolicy policy) {
+    require_snapshot_capacity_domain(batch_size, min_width, max_width);
+    const std::int32_t batch    = std::max(batch_size, 1);
+    const std::int32_t columns  = batch * max_width;
+    const std::int32_t min_cols = batch * min_width;
+    const SplitGdnGeometry geometry{4096, max_width, 4096, 4096, 4096, 8192, 8192};
+    std::size_t projection = split_gdn_fallback_bytes(geometry, columns);
+    projection             = std::max(projection,
+                                      sm70_projection_bytes(QType::Q4_G64_FP16, QType::Q5_G64_FP16,
+                                                            8192, 4096, min_cols, columns,
+                                                            LinearPolicy::A16Only));
+    if (allows_a8_int(policy)) {
+        projection = std::max(
+            projection,
+            detail::q4_q5_gdn_input_a8_workspace_capacity_bytes_for(4096, min_cols, columns));
+    }
+    if (allows_cublas_prefill(policy) &&
+        detail::cublas_prefill_first_width(detail::kCublasGdnInput, min_cols, columns) != 0) {
+        projection = std::max(
+            projection,
+            detail::w4_cublas_projection_workspace_capacity_bytes(8192, 4096, min_cols, columns));
+    }
+    return composed_snapshot_capacity(8192, columns, projection);
+}
+
+std::size_t split_9b_record_capacity(std::int32_t batch_size, std::int32_t min_width,
+                                     std::int32_t max_width, LinearPolicy policy) {
+    require_record_capacity_domain(batch_size, min_width, max_width);
+    const std::int32_t batch    = std::max(batch_size, 1);
+    const std::int32_t columns  = batch * max_width;
+    const std::int32_t min_cols = batch * min_width;
+    const SplitGdnGeometry geometry{4096, max_width, 4096, 4096, 4096, 8192, 8192};
+    std::size_t projection = split_gdn_fallback_bytes(geometry, columns);
+    projection             = std::max(projection,
+                                      sm70_projection_bytes(QType::Q4_G64_FP16, QType::Q5_G64_FP16,
+                                                            8192, 4096, min_cols, columns,
+                                                            LinearPolicy::A16Only));
+    if (allows_a8_int(policy)) {
+        projection = std::max(
+            projection,
+            detail::q4_q5_gdn_input_a8_workspace_capacity_bytes_for(4096, min_cols, columns));
+    }
+    if (allows_cublas_prefill(policy) &&
+        detail::cublas_prefill_first_width(detail::kCublasGdnInput, min_cols, columns) != 0) {
+        projection = std::max(
+            projection,
+            detail::w4_cublas_projection_workspace_capacity_bytes(8192, 4096, min_cols, columns));
+    }
+    return projection;
+}
+
 std::size_t gdn_input_proj_split_conv_snapshot_workspace_capacity_bytes(QType qk_qtype,
                                                                         QType value_z_qtype,
                                                                         std::int32_t batch_size,
@@ -1271,8 +1425,11 @@ std::size_t gdn_input_proj_split_conv_snapshot_workspace_capacity_bytes(
             t2_two_parent_projection_bytes(std::max(batch_size, 1) * min_width, columns, policy));
     }
     if (qk_qtype == QType::Q4_G64_FP16 && value_z_qtype == QType::Q5_G64_FP16) {
-        return gdn_input_proj_conv_snapshot_workspace_capacity_bytes(2048, 2048, 6144, batch_size,
-                                                                     min_width, max_width);
+        const std::size_t dense =
+            gdn_input_proj_conv_snapshot_workspace_capacity_bytes(2048, 2048, 6144, batch_size,
+                                                                  min_width, max_width);
+        return std::max(dense, split_9b_snapshot_capacity(batch_size, min_width, max_width,
+                                                         policy));
     }
     throw std::invalid_argument("gdn_input_proj_conv_snapshot workspace: unregistered pair");
 }
@@ -1295,8 +1452,11 @@ std::size_t gdn_input_proj_split_conv_record_workspace_capacity_bytes(
                                               std::max(batch_size, 1) * max_width, policy);
     }
     if (qk_qtype == QType::Q4_G64_FP16 && value_z_qtype == QType::Q5_G64_FP16) {
-        return gdn_input_proj_conv_record_workspace_capacity_bytes(2048, 2048, 6144, batch_size,
-                                                                   min_width, max_width);
+        const std::size_t dense =
+            gdn_input_proj_conv_record_workspace_capacity_bytes(2048, 2048, 6144, batch_size,
+                                                                min_width, max_width);
+        return std::max(dense, split_9b_record_capacity(batch_size, min_width, max_width,
+                                                       policy));
     }
     throw std::invalid_argument("gdn_input_proj_conv_record workspace: unregistered pair");
 }
@@ -1378,35 +1538,39 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& qk_weight,
                                   const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
                                   Tensor& value, Tensor& z, LinearPolicy policy, WorkspaceArena& ws,
                                   cudaStream_t stream) {
+    NINFER_OP_PROF_T("gdn_conv_snapshot", stream, x.ne[1]);
+    NINFER_SYNC_PROBE("gdn_conv_snapshot", stream);
     validate_policy(policy);
-    constexpr std::int32_t kHidden     = 5120;
-    constexpr std::int32_t kQueryRows  = 2048;
-    constexpr std::int32_t kKeyRows    = 2048;
-    constexpr std::int32_t kValueRows  = 6144;
-    constexpr std::int32_t kZRows      = 6144;
-    constexpr std::int32_t kChannels   = kQueryRows + kKeyRows + kValueRows;
-    constexpr std::int32_t kParentRows = kValueRows + kZRows;
-    const ConvGeometry geometry        = require_snapshot_input(x, kHidden);
-    const bool ternary                 = t2_two_parent(qk_weight, value_z_weight);
+    const ConvGeometry geometry   = require_snapshot_input(x, x.ne[0]);
+    const std::int32_t hidden     = x.ne[0];
+    const std::int32_t query_rows = query.ne[0];
+    const std::int32_t key_rows   = key.ne[0];
+    const std::int32_t value_rows = value.ne[0];
+    const std::int32_t z_rows     = z.ne[0];
+    const std::int32_t channels   = query_rows + key_rows + value_rows;
+    if (query_rows <= 0 || key_rows <= 0 || value_rows <= 0 || z_rows <= 0) {
+        throw std::invalid_argument("gdn_input_proj_conv_snapshot: invalid destination rows");
+    }
+    const bool ternary = t2_two_parent(qk_weight, value_z_weight);
     require_rowsplit(qk_weight, ternary ? QType::T2_G128_FP16 : QType::Q4_G64_FP16,
-                     kQueryRows + kKeyRows, "qk weight");
+                     query_rows + key_rows, hidden, "qk weight");
     require_rowsplit(value_z_weight, ternary ? QType::T2_G128_FP16 : QType::Q5_G64_FP16,
-                     kParentRows, "value/z weight");
+                     value_rows + z_rows, hidden, "value/z weight");
     require_snapshot_operands(conv_weight, conv_states, valid_columns, initial_state_slots,
-                              snapshot_base_slots, kChannels, geometry);
-    require_conv_tensor(query, kQueryRows, geometry.width, geometry.batch,
+                              snapshot_base_slots, channels, geometry);
+    require_conv_tensor(query, query_rows, geometry.width, geometry.batch,
                         "gdn_input_proj_conv_snapshot", "query");
-    require_conv_tensor(key, kKeyRows, geometry.width, geometry.batch,
+    require_conv_tensor(key, key_rows, geometry.width, geometry.batch,
                         "gdn_input_proj_conv_snapshot", "key");
-    require_conv_tensor(value, kValueRows, geometry.width, geometry.batch,
+    require_conv_tensor(value, value_rows, geometry.width, geometry.batch,
                         "gdn_input_proj_conv_snapshot", "value");
-    require_conv_tensor(z, kZRows, geometry.width, geometry.batch, "gdn_input_proj_conv_snapshot",
+    require_conv_tensor(z, z_rows, geometry.width, geometry.batch, "gdn_input_proj_conv_snapshot",
                         "z");
 
     if (geometry.batch > 1) {
         compose_batched_snapshot(
             x, conv_weight, conv_states, valid_columns, initial_state_slots, snapshot_base_slots,
-            query, key, value, z, kQueryRows, kKeyRows, kValueRows, geometry, ws, stream,
+            query, key, value, z, query_rows, key_rows, value_rows, geometry, ws, stream,
             [&](const Tensor& x_flat, Tensor& projected, Tensor& z_flat) {
                 if (ternary) {
                     t2_two_parent_project(x_flat, qk_weight, value_z_weight, projected, z_flat,
@@ -1419,9 +1583,11 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& qk_weight,
         return;
     }
 
-    if (!ternary) { require_q4_q5_conv_admitted(geometry.width, geometry.batch); }
+    const bool fused_27b = !ternary && hidden == 5120 && query_rows == 2048 && key_rows == 2048 &&
+                           value_rows == 6144 && z_rows == 6144;
+    if (fused_27b) { require_q4_q5_conv_admitted(geometry.width, geometry.batch); }
     auto scope                 = ws.scope();
-    ProjectedWorkspace scratch = allocate_projected_workspace(ws, kChannels, geometry.width);
+    ProjectedWorkspace scratch = allocate_projected_workspace(ws, channels, geometry.width);
     if (ternary) {
         t2_two_parent_project(x, qk_weight, value_z_weight, scratch.projected, z, policy, ws,
                               stream);
@@ -1452,35 +1618,39 @@ void gdn_input_proj_conv_record(const Tensor& x, const Weight& qk_weight,
                                 LinearPolicy policy, WorkspaceArena& workspace,
                                 cudaStream_t stream) {
     validate_policy(policy);
-    constexpr std::int32_t kHidden     = 5120;
-    constexpr std::int32_t kQueryRows  = 2048;
-    constexpr std::int32_t kKeyRows    = 2048;
-    constexpr std::int32_t kValueRows  = 6144;
-    constexpr std::int32_t kZRows      = 6144;
-    constexpr std::int32_t kChannels   = kQueryRows + kKeyRows + kValueRows;
-    constexpr std::int32_t kParentRows = kValueRows + kZRows;
-    const ConvGeometry geometry        = require_record_input(x, kHidden);
-    const bool ternary                 = t2_two_parent(qk_weight, value_z_weight);
+    const ConvGeometry geometry   = require_record_input(x, x.ne[0]);
+    const std::int32_t hidden     = x.ne[0];
+    const std::int32_t query_rows = query.ne[0];
+    const std::int32_t key_rows   = key.ne[0];
+    const std::int32_t value_rows = value.ne[0];
+    const std::int32_t z_rows     = z.ne[0];
+    const std::int32_t channels   = query_rows + key_rows + value_rows;
+    if (query_rows <= 0 || key_rows <= 0 || value_rows <= 0 || z_rows <= 0) {
+        throw std::invalid_argument("gdn_input_proj_conv_record: invalid destination rows");
+    }
+    const bool ternary = t2_two_parent(qk_weight, value_z_weight);
     require_rowsplit(qk_weight, ternary ? QType::T2_G128_FP16 : QType::Q4_G64_FP16,
-                     kQueryRows + kKeyRows, "qk weight");
+                     query_rows + key_rows, hidden, "qk weight");
     require_rowsplit(value_z_weight, ternary ? QType::T2_G128_FP16 : QType::Q5_G64_FP16,
-                     kParentRows, "value/z weight");
-    require_record_operands(conv_weight, conv_states, valid_columns, initial_state_slots, kChannels,
+                     value_rows + z_rows, hidden, "value/z weight");
+    require_record_operands(conv_weight, conv_states, valid_columns, initial_state_slots, channels,
                             geometry);
-    require_conv_tensor(conv_record, kChannels, geometry.width, geometry.batch,
+    require_conv_tensor(conv_record, channels, geometry.width, geometry.batch,
                         "gdn_input_proj_conv_record", "conv record");
-    require_conv_tensor(query, kQueryRows, geometry.width, geometry.batch,
+    require_conv_tensor(query, query_rows, geometry.width, geometry.batch,
                         "gdn_input_proj_conv_record", "query");
-    require_conv_tensor(key, kKeyRows, geometry.width, geometry.batch, "gdn_input_proj_conv_record",
+    require_conv_tensor(key, key_rows, geometry.width, geometry.batch, "gdn_input_proj_conv_record",
                         "key");
-    require_conv_tensor(value, kValueRows, geometry.width, geometry.batch,
+    require_conv_tensor(value, value_rows, geometry.width, geometry.batch,
                         "gdn_input_proj_conv_record", "value");
-    require_conv_tensor(z, kZRows, geometry.width, geometry.batch, "gdn_input_proj_conv_record",
+    require_conv_tensor(z, z_rows, geometry.width, geometry.batch, "gdn_input_proj_conv_record",
                         "z");
     require_record_nonoverlap(x, conv_weight, conv_states, valid_columns, initial_state_slots,
                               conv_record, query, key, value, z, workspace);
 
-    if (!ternary) { require_q4_q5_conv_admitted(geometry.width, geometry.batch); }
+    const bool fused_27b = !ternary && hidden == 5120 && query_rows == 2048 && key_rows == 2048 &&
+                           value_rows == 6144 && z_rows == 6144;
+    if (fused_27b) { require_q4_q5_conv_admitted(geometry.width, geometry.batch); }
     compose_record(x, conv_weight, conv_states, valid_columns, initial_state_slots, conv_record,
                    query, key, value, z, geometry, workspace, stream,
                    [&](const Tensor& x_flat, Tensor& record_flat, Tensor& z_flat) {
@@ -1522,6 +1692,7 @@ void gdn_input_proj_conv_record(const Tensor& x, const Weight& query_key_value_z
                                 Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
                                 Tensor& z, LinearPolicy policy, WorkspaceArena& workspace,
                                 cudaStream_t stream) {
+    NINFER_OP_PROF_T("gdn_conv_record", stream, x.ne[1]);
     dispatch_single_parent_record(x, query_key_value_z_weight, conv_weight, conv_states,
                                   valid_columns, initial_state_slots, conv_record, query, key,
                                   value, z, policy, workspace, stream);
@@ -1594,6 +1765,7 @@ std::size_t gdn_input_proj_workspace_capacity_bytes(const PartProjectionWeights&
 void gdn_input_proj(const Tensor& x, const PartProjectionWeights& weights, Tensor& qkv, Tensor& z,
                     WorkspaceArena& workspace, cudaStream_t stream, const void* vector_input,
                     GraphBranch* z_branch) {
+    NINFER_OP_PROF_T("gdn_input_proj", stream, x.ne[1]);
     const PartGdnGeometry rows = require_part_gdn(weights);
     const std::int32_t cols    = x.ne[1];
     if (cols <= 0) { throw std::invalid_argument("gdn_input_proj: T must be positive"); }
@@ -1701,7 +1873,17 @@ void project_pair(const Tensor& x, const Weight& qk_weight, const Weight& value_
                        stream);
         return;
     }
-    gdn_input_proj(x, qk_weight, value_z_weight, qkv, z, stream);
+    if (x.ne[0] == 5120 && qk_weight.n == 4096 && value_z_weight.n == 12288) {
+        gdn_input_proj(x, qk_weight, value_z_weight, qkv, z, stream);
+        return;
+    }
+    // The Qwen3.5-9B (4096 hidden) profile shares the policy-aware routes: its integer A8 and
+    // cuBLAS projections where the policy admits them, and the generic workspace route otherwise.
+    if (x.ne[0] == 4096 && qk_weight.n == 4096 && value_z_weight.n == 8192) {
+        gdn_input_proj(x, qk_weight, value_z_weight, qkv, z, policy, workspace, stream);
+        return;
+    }
+    gdn_input_proj(x, qk_weight, value_z_weight, qkv, z, LinearPolicy::A16Only, workspace, stream);
 }
 
 } // namespace
@@ -1743,6 +1925,7 @@ void gdn_projected_conv_snapshot(const Tensor& projected, const Tensor& conv_wei
                                  const Tensor& initial_state_slots,
                                  const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
                                  Tensor& value, cudaStream_t stream) {
+    NINFER_OP_PROF_T("gdn_proj_conv_snapshot", stream, projected.ne[1]);
     const char* op              = "gdn_projected_conv_snapshot";
     const ConvGeometry geometry = require_projected(projected, query, key, value, op);
     if (!batch_rows_admitted(geometry.width, geometry.batch)) {
@@ -1772,6 +1955,7 @@ void gdn_projected_conv_record(const Tensor& conv_record, const Tensor& conv_wei
                                const Tensor& conv_states, const Tensor& valid_columns,
                                const Tensor& initial_state_slots, Tensor& query, Tensor& key,
                                Tensor& value, cudaStream_t stream) {
+    NINFER_OP_PROF_T("gdn_proj_conv_record", stream, conv_record.ne[1]);
     const char* op              = "gdn_projected_conv_record";
     const ConvGeometry geometry = require_projected(conv_record, query, key, value, op);
     if (geometry.width < 2 || geometry.width > 64 || geometry.batch > 8 ||

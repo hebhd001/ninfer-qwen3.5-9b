@@ -222,11 +222,29 @@ __global__ void quantize_activations(const __nv_bfloat16* __restrict__ x, std::i
     constexpr std::int32_t kGroups = kCols / kGroup;
     constexpr int kNTiles          = BN / 8;
     const std::int32_t token       = blockIdx.x;
-    if (token >= tokens) { return; }
-    const std::int32_t cb     = token / BN;
-    const std::int32_t tok_in = token % BN;
-    const int nt              = tok_in / 8;
-    const int gid             = tok_in % 8;
+    const std::int32_t cb          = token / BN;
+    const std::int32_t tok_in      = token % BN;
+    const int nt                   = tok_in / 8;
+    const int gid                  = tok_in % 8;
+    if (token >= tokens) {
+        // Padded columns of the last tile: the GEMM still reads this layout, so leave finite
+        // zeroes rather than whatever the arena held. Their results are discarded by the epilogue.
+        for (std::int32_t g = threadIdx.x; g < kGroups; g += blockDim.x) {
+            scales[(static_cast<std::size_t>(cb) * kGroups + g) * BN + tok_in] =
+                __float2half(0.0F);
+            std::int8_t* tile =
+                codes + ((static_cast<std::size_t>(cb) * kGroups + g) * kNTiles + nt) * (32 * 16);
+            for (int ks = 0; ks < 2; ++ks) {
+                for (int hi = 0; hi < 2; ++hi) {
+                    for (int tig = 0; tig < 4; ++tig) {
+                        *reinterpret_cast<unsigned*>(tile + (gid * 4 + tig) * 16 + ks * 8 +
+                                                     hi * 4) = 0u;
+                    }
+                }
+            }
+        }
+        return;
+    }
 
     for (std::int32_t g = threadIdx.x; g < kGroups; g += blockDim.x) {
         const __nv_bfloat16* src = x + static_cast<std::size_t>(token) * kCols + g * kGroup;
@@ -593,7 +611,9 @@ template <class Codec, int MT, int NT, class RowMap, bool TuringShapes>
 }
 
 [[nodiscard]] inline bool tokens_supported(std::int32_t tokens) {
-    return tokens >= 128 && tokens % 128 == 0;
+    // The kernel pads the last column tile and its epilogue drops the padded columns, so any
+    // width wide enough to amortise the weight stream is admitted.
+    return tokens >= 128;
 }
 
 // Launches a8_mma_kernel over `grid` with the current device's shape set

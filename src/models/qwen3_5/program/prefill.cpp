@@ -1520,8 +1520,12 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 // it keys resume points by content and splits only at its own exact taps, so
                 // each split would be a whole extra pass over the model for nothing.
                 const auto& rewrite_frontiers = staged.prompt.identity.rewrite_execution_frontiers;
+                // Without any capture group the request publishes no continuation and keeps no
+                // rewrite checkpoint, so a split at those boundaries only buys an extra pass over
+                // the model for the tail; the hybrid cache (and a capture-less CLI run) skips it.
+                const bool split_rewrites = !staged.capture_groups.empty();
                 const auto rewrite_split =
-                    hybrid_lane != nullptr && hybrid_lane->active
+                    !split_rewrites || (hybrid_lane != nullptr && hybrid_lane->active)
                         ? rewrite_frontiers.end()
                         : std::upper_bound(rewrite_frontiers.begin(), rewrite_frontiers.end(),
                                            staged.cursor);
@@ -1572,6 +1576,21 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                     in_pass_count = 0;
                 };
                 const bool drafter = drafter_at(staged.cursor);
+                if (std::getenv("NINFER_PREFILL_DEBUG") != nullptr) {
+                    std::fprintf(stderr,
+                                 "[pdebug] cursor=%u remaining=%u nominal=%u chunk=%u split=%d "
+                                 "capture=%d rewrite=%d drafter=%d taps=%zu\n",
+                                 staged.cursor, remaining, nominal, prefill_chunk,
+                                 split_frontier ? static_cast<int>(*split_frontier) : -1,
+                                 capture_frontier ? static_cast<int>(*capture_frontier) : -1,
+                                 rewrite_split != rewrite_frontiers.end()
+                                     ? static_cast<int>(*rewrite_split)
+                                     : -1,
+                                 staged.drafter_frontier
+                                     ? static_cast<int>(*staged.drafter_frontier)
+                                     : -1,
+                                 gdn_taps.size());
+                }
                 // When every masked drafter layer uses a bounded sliding window and this entire
                 // chunk expires before the next checkpoint or prompt end, skip capturing and
                 // projecting its context K/V (the logical frontier still advances below).

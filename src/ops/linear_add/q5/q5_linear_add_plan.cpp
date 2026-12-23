@@ -36,9 +36,12 @@ struct RouteSpec {
     Q5LinearAddScheduleId schedule;
 };
 
-constexpr std::array<SupportSpec, 2> kSupports{{
+constexpr std::array<SupportSpec, 4> kSupports{{
     {5120, 6144, 6144},
     {5120, 17408, 17408},
+    // Qwen3.5-9B output projections (attention/gdn output [4096,4096], MLP down [4096,12288]).
+    {4096, 4096, 4096},
+    {4096, 12288, 12288},
 }};
 
 // The 2..10 band is measured too (2026-09-09, same bench, --tokens 1,2,4,6,8,10,12,16, medians of
@@ -157,6 +160,18 @@ constexpr std::array<RouteSpec, 7> kK17408Routes{{
     {{513, kAnyCols}, Q5LinearAddScheduleId::MmaResidualR64C128Tail},
 }};
 
+// 9B (4096 rows) routes. split2 and the small-T MMA cover the narrow decode and verify widths;
+// beyond them the column bands follow kK17408Routes.
+constexpr std::array<RouteSpec, 7> kRows4096Routes{{
+    {{1, 2}, Q5LinearAddScheduleId::Split2ExactResidual},
+    {{3, 32}, Q5LinearAddScheduleId::SmallTMmaResidual},
+    {{33, 64}, Q5LinearAddScheduleId::MmaResidualR64C32S4},
+    {{65, 103}, Q5LinearAddScheduleId::MmaResidualR64C32S3},
+    {{104, 127}, Q5LinearAddScheduleId::MmaResidualR64C64},
+    {{128, 512}, Q5LinearAddScheduleId::MmaResidualR64C128},
+    {{513, kAnyCols}, Q5LinearAddScheduleId::MmaResidualR64C128Tail},
+}};
+
 // Upstream's tables for the unified templates, measured on an RTX 5090.
 constexpr std::array<RouteSpec, 13> kK6144UnifiedRoutes{{
     {{1, 4}, Q5LinearAddScheduleId::UnifiedSplit2Exact},
@@ -202,7 +217,8 @@ constexpr bool catalog_is_closed(const std::array<RouteSpec, N>& routes) noexcep
 }
 
 static_assert(catalog_is_closed(kK6144Routes) && catalog_is_closed(kK17408Routes) &&
-                  catalog_is_closed(kK6144UnifiedRoutes) && catalog_is_closed(kK17408UnifiedRoutes),
+                  catalog_is_closed(kRows4096Routes) && catalog_is_closed(kK6144UnifiedRoutes) &&
+                  catalog_is_closed(kK17408UnifiedRoutes),
               "Q5 LinearAdd routes must be exact, contiguous, and closed");
 
 bool supported_shape(const Q5LinearAddProblem& problem) noexcept {
@@ -317,6 +333,7 @@ Q5LinearAddPlan q5_linear_add_resolve_plan(const Q5LinearAddProblem& problem) {
         throw std::logic_error("q5 linear_add: admitted problem has no covering route");
     };
     const std::string shape = std::to_string(problem.rows) + "x" + std::to_string(problem.k);
+    if (problem.rows == 4096) { return resolve_from(kRows4096Routes); }
     if (fused_route_table("unified/q5_linear_add/" + shape, problem.cols) ==
         LinearRouteTable::Unified) {
         return problem.k == 6144 ? resolve_from(kK6144UnifiedRoutes)

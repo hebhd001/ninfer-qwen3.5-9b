@@ -357,3 +357,23 @@ Qualification: the e4m3 fragment and codec tests against an independent FP32 acc
 2^-10 of magnitude), the five production shapes through their real dispatch against the same
 oracle, and the perplexity A/B above. The A16 build for the comparison is a full reconfigure with
 the option off, verified by the macro's absence from its compile commands.
+
+## Qwen3.5-9B prefill routes (RTX A6000, sm_86)
+
+Measured with `ninfer-perplexity` on `ninfer-ppl-1m-v1` quick mode (4 streams, 253,828 scored
+tokens), `--context 2048 --stride 2048 --disjoint`, `--kv-dtype int8`, artifact
+`Qwen3.5-9B-UD-Q4_K_XL-ninfer-v3.ninfer` (Q4/Q5 group-64 RowSplit text, Q6 head), on a shared
+A6000 (three other inference servers using ~60% of the GPU), so the token rates are relative:
+
+| prefill route | PPL | vs A8 | scoring rate |
+|---|---:|---:|---:|
+| default integer A8 | 6.552405 | — | 1.74k tok/s |
+| `--no-prefill-a8` (A16) | 6.554258 | +0.028% | 1.53k tok/s |
+| `--prefill-cublas --no-prefill-cublas-projections` | 6.565475 | +0.199% | 2.35k tok/s |
+| `--prefill-cublas` | 6.575716 | +0.356% | 2.62k tok/s |
+
+The integer A8 route is quality-equivalent to A16 (and slightly better on this corpus); both
+cuBLAS routes are lossy and stay opt-in. For Qwen3.5-9B, automatic MTP uses one draft token
+(verify width 2): on the fixed chat prompt it accepts 1.78 tokens/round against 2.00 for the
+default width 3, while each wider round costs an extra MTP layer plus output-head pass; the
+greedy and sampled outputs are byte-identical to the wider window at the same seed.

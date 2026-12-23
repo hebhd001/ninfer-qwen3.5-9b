@@ -13,8 +13,8 @@ namespace ninfer::ops::detail {
 
 enum class CausalAttentionRoute { SmallT, ChunkedSmallT, Prompt };
 
-std::int32_t causal_attention_split_capacity(std::int32_t q_heads, std::int32_t tokens,
-                                             KvCacheStorage cache_storage,
+std::int32_t causal_attention_split_capacity(std::int32_t q_heads, std::int32_t kv_heads,
+                                             std::int32_t tokens, KvCacheStorage cache_storage,
                                              CausalAttentionExecutionEnvelope envelope,
                                              std::int32_t batch_size = 1);
 

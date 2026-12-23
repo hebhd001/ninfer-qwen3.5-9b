@@ -21,6 +21,12 @@ void bf16_gdn_norm_gating_proj_35_launch(const Tensor& x, const Tensor& norm_wei
                                          const Tensor& alog, const Tensor& bias, Tensor& g,
                                          Tensor& beta, const Tensor* signs, cudaStream_t stream,
                                          void* vector_input = nullptr, bool transposed = false);
+// ... and over the Qwen3.5-9B's 4096 rows and 32 heads.
+void bf16_gdn_norm_gating_proj_9_launch(const Tensor& x, const Tensor& norm_weight, float eps,
+                                        Tensor& h, const Weight& a_weight, const Weight& b_weight,
+                                        const Tensor& alog, const Tensor& bias, Tensor& g,
+                                        Tensor& beta, const Tensor* signs, cudaStream_t stream,
+                                        void* vector_input = nullptr, bool transposed = false);
 
 enum class Bf16GdnGatingTokenVariant {
     None,
@@ -43,6 +49,10 @@ void bf16_gdn_gating_proj_small_t_split10_launch(const Tensor& x, const Weight& 
 // for a split no route launches or when the device cannot be queried.
 [[nodiscard]] std::int32_t
 bf16_gdn_gating_proj_mma_resident_ctas_per_sm(bool geometry35, std::int32_t split_k) noexcept;
+
+// The same residency query for the 9B (32 heads, 4096 rows) cooperative split-K MMA kernels.
+[[nodiscard]] std::int32_t
+bf16_gdn_gating_proj_9b_mma_resident_ctas_per_sm(std::int32_t split_k) noexcept;
 
 // Cooperative launchers return false without submitting work only when the selected device cannot
 // make one complete token tile resident. The Op wrapper owns the non-cooperative fallback.
@@ -92,6 +102,28 @@ void bf16_gdn_gating_proj_35_simt_c8_launch(const Tensor& x, const Weight& a_wei
     const Weight& b_weight, const Tensor& A_log, const Tensor& dt_bias, void* workspace, Tensor& g,
     Tensor& beta, std::int32_t multiprocessor_count, cudaStream_t stream);
 void bf16_gdn_gating_proj_35_mma_unsplit_launch(Bf16GdnGatingTokenVariant variant, const Tensor& x,
+                                                const Weight& a_weight, const Weight& b_weight,
+                                                const Tensor& A_log, const Tensor& dt_bias,
+                                                Tensor& g, Tensor& beta, cudaStream_t stream);
+
+// The 9B (32 heads, 4096 rows) cooperative split-K and unsplit MMA launchers.
+[[nodiscard]] bool bf16_gdn_gating_proj_9b_mma_split16_launch(
+    Bf16GdnGatingTokenVariant variant, const Tensor& x, const Weight& a_weight,
+    const Weight& b_weight, const Tensor& A_log, const Tensor& dt_bias, void* workspace, Tensor& g,
+    Tensor& beta, std::int32_t multiprocessor_count, cudaStream_t stream);
+[[nodiscard]] bool bf16_gdn_gating_proj_9b_mma_split8_launch(
+    Bf16GdnGatingTokenVariant variant, const Tensor& x, const Weight& a_weight,
+    const Weight& b_weight, const Tensor& A_log, const Tensor& dt_bias, void* workspace, Tensor& g,
+    Tensor& beta, std::int32_t multiprocessor_count, cudaStream_t stream);
+[[nodiscard]] bool bf16_gdn_gating_proj_9b_mma_split4_launch(
+    Bf16GdnGatingTokenVariant variant, const Tensor& x, const Weight& a_weight,
+    const Weight& b_weight, const Tensor& A_log, const Tensor& dt_bias, void* workspace, Tensor& g,
+    Tensor& beta, std::int32_t multiprocessor_count, cudaStream_t stream);
+[[nodiscard]] bool bf16_gdn_gating_proj_9b_mma_split2_launch(
+    Bf16GdnGatingTokenVariant variant, const Tensor& x, const Weight& a_weight,
+    const Weight& b_weight, const Tensor& A_log, const Tensor& dt_bias, void* workspace, Tensor& g,
+    Tensor& beta, std::int32_t multiprocessor_count, cudaStream_t stream);
+void bf16_gdn_gating_proj_9b_mma_unsplit_launch(Bf16GdnGatingTokenVariant variant, const Tensor& x,
                                                 const Weight& a_weight, const Weight& b_weight,
                                                 const Tensor& A_log, const Tensor& dt_bias,
                                                 Tensor& g, Tensor& beta, cudaStream_t stream);

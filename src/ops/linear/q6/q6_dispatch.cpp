@@ -26,6 +26,7 @@ constexpr std::array kShapes{
     ShapeEntry{248320, 2048, select_q6_n248320_k2048, select_q6_n248320_k2048_unified,
                routed_q6_head},
     ShapeEntry{1152, 1536, select_q6_n1152_k1536, select_q6_n1152_k1536_unified},
+    ShapeEntry{248320, 4096, select_q6_n248320_k4096},
 };
 } // namespace
 

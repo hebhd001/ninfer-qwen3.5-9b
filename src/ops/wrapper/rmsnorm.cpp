@@ -1,5 +1,6 @@
 // ninfer::ops - rmsnorm wrapper: public api validation and launcher dispatch.
 #include "ninfer/ops/rmsnorm.h"
+#include "ops/common/op_prof.h"
 #include "ninfer/ops/gated_rmsnorm.h"
 
 #include "ops/launcher/rmsnorm.h" // detail::rmsnorm_launch
@@ -95,6 +96,8 @@ void rmsnorm_impl(const Tensor& x, const Tensor& weight, float eps, bool unit_of
 
 void rmsnorm(const Tensor& x, const Tensor& weight, float eps, bool unit_offset, Tensor& out,
              cudaStream_t stream) {
+    NINFER_OP_PROF_T("rmsnorm", stream, x.ne[1]);
+    NINFER_SYNC_PROBE("rmsnorm", stream);
     rmsnorm_impl(x, weight, eps, unit_offset, nullptr, false, out, stream);
 }
 
@@ -115,6 +118,8 @@ void rmsnorm_quantize(const Tensor& x, const Tensor& weight, float eps, bool uni
 
 void gated_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor& z, GateActivation gate,
                    float eps, Tensor& out, cudaStream_t stream) {
+    NINFER_OP_PROF_T("gated_rmsnorm", stream, x.ne[1]);
+    NINFER_SYNC_PROBE("gated_rmsnorm", stream);
     rmsnorm_impl(x, weight, eps, false, &z, gate == GateActivation::Sigmoid, out, stream);
 }
 

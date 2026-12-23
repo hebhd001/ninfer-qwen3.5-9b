@@ -3,10 +3,12 @@
 #include "core/weight.h"
 #include "core/weight_view.h"
 #include "ninfer/ops/linear.h"
+#include "ops/common/op_prof.h"
 #include "ninfer/ops/linear_swiglu.h"
 #include "ninfer/ops/silu_mul.h"
 
 #include "ops/linear/fp8/fp8_format.h"
+#include "ops/linear/row_split_view.h"
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
 #include "ops/linear/sm70/sm70_dequantize.h"
@@ -59,6 +61,18 @@ void validate_policy(LinearPolicy policy) {
 
 namespace {
 
+// Unregistered gate/up shapes (the 9B's `[24576,4096]`) run the format's runtime-shape linear
+// into a BF16 gate/up plane and apply SwiGLU over its two halves.
+std::size_t generic_linear_swiglu_route_bytes(QType qtype, std::int32_t gate_up_rows,
+                                              std::int32_t input_rows, std::int32_t min_tokens,
+                                              std::int32_t max_tokens) {
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc(DType::BF16, {gate_up_rows, max_tokens});
+    return layout.peak_bytes(1) +
+           linear_workspace_capacity_bytes(qtype, gate_up_rows, input_rows,
+                                           LinearPolicy::A16Only, min_tokens, max_tokens);
+}
+
 std::size_t linear_swiglu_route_workspace_bytes(QType qtype, std::int32_t gate_up_rows,
                                                 std::int32_t input_rows, LinearPolicy policy,
                                                 std::int32_t min_tokens, std::int32_t max_tokens) {
@@ -77,6 +91,13 @@ std::size_t linear_swiglu_route_workspace_bytes(QType qtype, std::int32_t gate_u
         return layout.peak_bytes(1);
     }
     if (qtype == QType::Q8_G32_FP16) {
+        const bool registered =
+            (gate_up_rows == 12288 && input_rows == 2048) ||
+            (gate_up_rows == 34816 && input_rows == 5120);
+        if (!registered) {
+            return generic_linear_swiglu_route_bytes(qtype, gate_up_rows, input_rows, min_tokens,
+                                                     max_tokens);
+        }
         (void)detail::q8_linear_swiglu_resolve_plan(
             {gate_up_rows, gate_up_rows / 2, input_rows, input_rows, min_tokens});
         (void)detail::q8_linear_swiglu_resolve_plan(
@@ -84,6 +105,22 @@ std::size_t linear_swiglu_route_workspace_bytes(QType qtype, std::int32_t gate_u
         return 0;
     }
     if (qtype == QType::Q4_G64_FP16) {
+        if (gate_up_rows != 34816 || input_rows != 5120) {
+            std::size_t bytes = generic_linear_swiglu_route_bytes(
+                qtype, gate_up_rows, input_rows, min_tokens, max_tokens);
+            const bool nineb_a8 = gate_up_rows == 24576 && input_rows == 4096 &&
+                                  allows_a8_int(policy);
+            if (nineb_a8) {
+                bytes = std::max(bytes, detail::q4a8_swiglu_workspace_capacity_bytes_for(
+                                            input_rows, min_tokens, max_tokens));
+            }
+            if (!allows_cublas_prefill(policy)) { return bytes; }
+            const std::int32_t first =
+                detail::cublas_prefill_first_width(detail::kCublasGateUp, min_tokens, max_tokens);
+            if (first == 0) { return bytes; }
+            return std::max(bytes, detail::w4_cublas_prefill_workspace_capacity_bytes(
+                                       gate_up_rows, input_rows, first, max_tokens));
+        }
         // Every valid policy admits the A16 route (upstream relaxed the A16-only check); the
         // integer-A8 policies additionally admit the q4a8 prefill and small-T decode routes.
         const std::size_t a16 = detail::q4_linear_swiglu_capacity_workspace_bytes(
@@ -172,6 +209,8 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
 
 void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, LinearPolicy policy,
                    WorkspaceArena& ws, cudaStream_t stream, const void* vector_input) {
+    NINFER_OP_PROF_T4("linear_swiglu", stream, x.ne[1], gate_up_weight.k, gate_up_weight.n, static_cast<long long>(gate_up_weight.qtype));
+    NINFER_SYNC_PROBE("linear_swiglu", stream);
     validate_policy(policy);
     if (x.dtype != DType::BF16 || out.dtype != DType::BF16) {
         throw std::invalid_argument("linear_swiglu: x/out must be BF16");
@@ -188,8 +227,11 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
     const bool q8_shape = x.ne[0] == 2048 && out.ne[0] == 6144 && gate_up_weight.n == 12288 &&
                           gate_up_weight.k == 2048 && gate_up_weight.padded_shape[0] == 12288 &&
                           gate_up_weight.padded_shape[1] == 2048;
+    const bool nineb_shape = x.ne[0] == 4096 && out.ne[0] == 12288 && gate_up_weight.n == 24576 &&
+                             gate_up_weight.k == 4096 && gate_up_weight.padded_shape[0] == 24576 &&
+                             gate_up_weight.padded_shape[1] == 4096;
     if (t <= 0 || x.ne[2] != 1 || x.ne[3] != 1 || out.ne[1] != t || out.ne[2] != 1 ||
-        out.ne[3] != 1 || (!large_shape && !q8_shape)) {
+        out.ne[3] != 1 || (!large_shape && !q8_shape && !nineb_shape)) {
         throw std::invalid_argument("linear_swiglu: invalid tensor shape");
     }
     if (!x.is_contiguous() || !out.is_contiguous()) {
@@ -197,6 +239,64 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
     }
     if (!aligned_to(x.data, 16) || !aligned_to(out.data, 16)) {
         throw std::invalid_argument("linear_swiglu: x/out must be non-null and 16-byte aligned");
+    }
+
+    if (nineb_shape) {
+        // One column through the Q4 gate_up parent: gate row r and up row r+intermediate are the
+        // two parents of a runtime Q4 GEMV pair, so the paired kernel fuses the projection and
+        // SwiGLU in one pass over the weight instead of a full gate_up plane plus silu_mul.
+        if (t == 1 && gate_up_weight.qtype == QType::Q4_G64_FP16 &&
+            gate_up_weight.layout == QuantLayout::RowSplit &&
+            gate_up_weight.scale_dtype == DType::FP16 && gate_up_weight.ndim == 2 &&
+            gate_up_weight.shape[0] == gate_up_weight.n &&
+            gate_up_weight.shape[1] == gate_up_weight.k && gate_up_weight.qdata != nullptr &&
+            gate_up_weight.scales != nullptr) {
+            const Weight gate =
+                detail::row_split_row_view(gate_up_weight, 0, out.ne[0]);
+            const Weight up =
+                detail::row_split_row_view(gate_up_weight, out.ne[0], out.ne[0]);
+            if (detail::q4_linear_swiglu_two_parent_gemv_supported(gate, up)) {
+                if (!aligned_to(x.data, 16) || !aligned_to(out.data, 16)) {
+                    throw std::invalid_argument(
+                        "linear_swiglu: x/out must be non-null and 16-byte aligned");
+                }
+                detail::q4_linear_swiglu_two_parent_gemv_launch(x, gate, up, out, stream);
+                return;
+            }
+        }
+        const bool row_split_q4 =
+            gate_up_weight.qtype == QType::Q4_G64_FP16 && is_row_split(gate_up_weight.layout) &&
+            gate_up_weight.scale_dtype == DType::FP16 && gate_up_weight.ndim == 2 &&
+            gate_up_weight.shape[0] == gate_up_weight.n &&
+            gate_up_weight.shape[1] == gate_up_weight.k && gate_up_weight.qdata != nullptr &&
+            gate_up_weight.scales != nullptr;
+        if (row_split_q4 && allows_cublas_prefill(policy) &&
+            detail::cublas_prefill_takes(detail::kCublasGateUp, t) &&
+            detail::w4_cublas_prefill_supported(gate_up_weight, t)) {
+            if (!aligned_to(gate_up_weight.qdata, 16) ||
+                !aligned_to(gate_up_weight.scales, 4)) {
+                throw std::invalid_argument(
+                    "linear_swiglu: required code/scale alignment is missing");
+            }
+            detail::w4_cublas_swiglu_launch(x, gate_up_weight, out, ws, stream);
+            return;
+        }
+        if (row_split_q4 && allows_a8_int(policy) &&
+            detail::q4a8_swiglu_supported(gate_up_weight, t)) {
+            if (!aligned_to(gate_up_weight.qdata, 16) || !aligned_to(gate_up_weight.scales, 4)) {
+                throw std::invalid_argument(
+                    "linear_swiglu: required code/scale alignment is missing");
+            }
+            detail::q4a8_swiglu_launch(x, gate_up_weight, out, ws, stream);
+            return;
+        }
+        auto scope     = ws.scope();
+        Tensor gate_up = ws.alloc(DType::BF16, {gate_up_weight.n, t});
+        linear(x, gate_up_weight, gate_up, LinearPolicy::A16Only, ws, stream);
+        const Tensor gate = gate_up.slice(0, 0, out.ne[0]);
+        const Tensor up   = gate_up.slice(0, out.ne[0], out.ne[0]);
+        silu_mul(gate, up, out, stream);
+        return;
     }
 
     // The panel layout is RowSplit's bytes permuted (sm_70 loads, read by its routes).

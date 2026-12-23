@@ -105,7 +105,12 @@ Q4Launch narrow(std::int32_t rows, std::int32_t k) {
 template <class Output>
 Q4Launch select(std::int32_t rows, std::int32_t k, std::int32_t tokens) {
     using namespace q4_instances;
-    if (tokens <= 1) return narrow<Output, gemv<GemvR1W8, Output>>(rows, k);
+    if (tokens <= 1) {
+        if constexpr (std::is_same_v<Output, LinearBf16Output>) {
+            if ((rows % 4) == 0 && (k % 128) == 0) return launch_q4_gemv_r4_w1_direct;
+        }
+        return narrow<Output, gemv<GemvR1W8, Output>>(rows, k);
+    }
     if (tokens <= 4) return narrow<Output, sliced<SlicedR16T8Capacity4, Output>>(rows, k);
     if (tokens <= 8) return narrow<Output, sliced<SlicedR16T8W4S2, Output>>(rows, k);
     if (tokens <= 16) return sliced<SlicedR32T16W4S2, Output>;

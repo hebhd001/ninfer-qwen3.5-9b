@@ -2,8 +2,10 @@
 #include "core/weight.h"
 #include "core/weight_view.h"
 #include "ninfer/ops/attn_input_proj.h"
+#include "ops/common/op_prof.h"
 #include "ninfer/ops/linear.h"
 #include "ops/linear/gguf/gguf_linear.h"
+#include "ops/linear/row_split_view.h"
 #include "ops/linear/part_projection.h"
 #include "ops/linear/sm70/sm70_dequantize.h"
 #include "ops/linear/sm70/sm70_gemm.h"
@@ -52,7 +54,8 @@ void require_matrix(const Tensor& tensor, std::int32_t rows, std::int32_t cols, 
     }
 }
 
-void require_rowsplit(const Weight& weight, QType qtype, std::int32_t rows, const char* label) {
+void require_rowsplit(const Weight& weight, QType qtype, std::int32_t rows, std::int32_t hidden,
+                      const char* label) {
     const bool no_high   = weight.qhigh == nullptr && weight.high_plane_bytes == 0;
     const bool q4_planes = qtype != QType::Q4_G64_FP16 || no_high;
     const bool t2_planes = qtype != QType::T2_G128_FP16 || no_high;
@@ -63,9 +66,9 @@ void require_rowsplit(const Weight& weight, QType qtype, std::int32_t rows, cons
     if (weight.qtype != qtype || !is_row_split(weight.layout) ||
         weight.scale_dtype != DType::FP16 ||
         weight.group_size != static_cast<std::uint32_t>(group) || weight.group != group ||
-        !t2_planes || weight.ndim != 2 || weight.n != rows || weight.k != 5120 ||
-        weight.shape[0] != rows || weight.shape[1] != 5120 || weight.padded_shape[0] != rows ||
-        weight.padded_shape[1] != 5120 || !q4_planes || !q5_planes ||
+        !t2_planes || weight.ndim != 2 || weight.n != rows || weight.k != hidden ||
+        weight.shape[0] != rows || weight.shape[1] != hidden || weight.padded_shape[0] != rows ||
+        weight.padded_shape[1] != hidden || !q4_planes || !q5_planes ||
         !aligned_to(weight.qdata, 16) || !aligned_to(weight.scales, 4) ||
         (qtype == QType::Q5_G64_FP16 && !aligned_to(weight.qhigh, 16))) {
         throw std::invalid_argument(std::string("attn_input_proj: invalid ") + label);
@@ -325,21 +328,74 @@ std::size_t attn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::in
 
 namespace {
 
-// Shape checks both split overloads owe their callers.
-void require_split_profile(const Tensor& x, const Weight& query_key_weight,
-                           const Weight& gate_value_weight, Tensor& q, Tensor& gate, Tensor& k,
-                           Tensor& v) {
-    constexpr std::int32_t kHidden = 5120;
-    constexpr std::int32_t kQRows  = 6144;
-    constexpr std::int32_t kKvRows = 1024;
-    const std::int32_t cols        = x.ne[1];
-    require_matrix(x, kHidden, cols, "x");
-    require_matrix(q, kQRows, cols, "q");
-    require_matrix(gate, kQRows, cols, "gate");
-    require_matrix(k, kKvRows, cols, "k");
-    require_matrix(v, kKvRows, cols, "v");
-    require_rowsplit(query_key_weight, QType::Q4_G64_FP16, kQRows + kKvRows, "query/key weight");
-    require_rowsplit(gate_value_weight, QType::Q5_G64_FP16, kQRows + kKvRows, "gate/value weight");
+// Shape checks both split overloads owe their callers. The partition is derived from the operands:
+// each parent fuses its query/gate half with its key/value half, so the query rows are q and gate's
+// rows, the KV rows are k and v's rows, and each parent holds query rows + KV rows. The Qwen3.5-27B
+// (5120 hidden, 6144 query, 1024 KV) and Qwen3.5-9B (4096 hidden, 4096 query, 1024 KV) profiles
+// are admitted.
+struct SplitAttnGeometry {
+    std::int32_t hidden     = 0;
+    std::int32_t columns    = 0;
+    std::int32_t q_rows     = 0;
+    std::int32_t kv_rows    = 0;
+    std::int32_t parent_rows = 0;
+};
+
+bool split_attn_is_27b(const SplitAttnGeometry& geometry) {
+    return geometry.hidden == 5120 && geometry.q_rows == 6144 && geometry.kv_rows == 1024;
+}
+
+bool split_attn_is_9b(const SplitAttnGeometry& geometry) {
+    return geometry.hidden == 4096 && geometry.q_rows == 4096 && geometry.kv_rows == 1024;
+}
+
+SplitAttnGeometry require_split_profile(const Tensor& x, const Weight& query_key_weight,
+                                        const Weight& gate_value_weight, Tensor& q, Tensor& gate,
+                                        Tensor& k, Tensor& v) {
+    const std::int32_t cols      = x.ne[1];
+    const std::int32_t hidden    = x.ne[0];
+    const std::int32_t q_rows    = q.ne[0];
+    const std::int32_t kv_rows   = k.ne[0];
+    if (cols <= 0 || hidden <= 0 || q_rows <= 0 || kv_rows <= 0 || gate.ne[0] != q_rows ||
+        v.ne[0] != kv_rows) {
+        throw std::invalid_argument("attn_input_proj: invalid q/gate or k/v partition");
+    }
+    const std::int32_t parent_rows = q_rows + kv_rows;
+    require_matrix(x, hidden, cols, "x");
+    require_matrix(q, q_rows, cols, "q");
+    require_matrix(gate, q_rows, cols, "gate");
+    require_matrix(k, kv_rows, cols, "k");
+    require_matrix(v, kv_rows, cols, "v");
+    require_rowsplit(query_key_weight, QType::Q4_G64_FP16, parent_rows, hidden,
+                     "query/key weight");
+    require_rowsplit(gate_value_weight, QType::Q5_G64_FP16, parent_rows, hidden,
+                     "gate/value weight");
+    const SplitAttnGeometry geometry{hidden, cols, q_rows, kv_rows, parent_rows};
+    if (!split_attn_is_27b(geometry) && !split_attn_is_9b(geometry)) {
+        throw std::invalid_argument("attn_input_proj: unsupported model geometry");
+    }
+    return geometry;
+}
+
+// The generic Q4/Q5 split route: each parent's query/gate and key/value row ranges run through
+// the registered row-split linears straight into their destination planes.
+void q4_q5_generic_split(const Tensor& x, const Weight& query_key_weight,
+                         const Weight& gate_value_weight, const SplitAttnGeometry& geometry,
+                         Tensor& q, Tensor& gate, Tensor& k, Tensor& v, LinearPolicy policy,
+                         WorkspaceArena* workspace, cudaStream_t stream) {
+    const auto project = [&](const Weight& parent, std::int32_t row_begin, std::int32_t rows,
+                             Tensor& out) {
+        const Weight view = detail::row_split_row_view(parent, row_begin, rows);
+        if (workspace != nullptr) {
+            linear(x, view, out, policy, *workspace, stream);
+        } else {
+            linear(x, view, out, stream);
+        }
+    };
+    project(query_key_weight, 0, geometry.q_rows, q);
+    project(query_key_weight, geometry.q_rows, geometry.kv_rows, k);
+    project(gate_value_weight, 0, geometry.q_rows, gate);
+    project(gate_value_weight, geometry.q_rows, geometry.kv_rows, v);
 }
 
 // Ternary pair: both parents are T2 (q/k rows [0,6144)/[6144,7168), gate/v likewise). The integer
@@ -361,8 +417,10 @@ bool t2_pair_project(const Tensor& x, const Weight& query_key_weight,
     require_matrix(gate, kQRows, cols, "gate");
     require_matrix(k, kKvRows, cols, "k");
     require_matrix(v, kKvRows, cols, "v");
-    require_rowsplit(query_key_weight, QType::T2_G128_FP16, kQRows + kKvRows, "query/key weight");
-    require_rowsplit(gate_value_weight, QType::T2_G128_FP16, kQRows + kKvRows, "gate/value weight");
+    require_rowsplit(query_key_weight, QType::T2_G128_FP16, kQRows + kKvRows, 5120,
+                     "query/key weight");
+    require_rowsplit(gate_value_weight, QType::T2_G128_FP16, kQRows + kKvRows, 5120,
+                     "gate/value weight");
     if (workspace != nullptr && detail::sm70::covers(query_key_weight, cols, Product::Attention) &&
         detail::sm70::covers(gate_value_weight, cols, Product::Attention)) {
         sm70_split(x, query_key_weight, {&q, &k}, &gate_value_weight, {&gate, &v}, policy,
@@ -398,12 +456,14 @@ bool t2_pair_project(const Tensor& x, const Weight& query_key_weight,
 void attn_input_proj(const Tensor& x, const Weight& query_key_weight,
                      const Weight& gate_value_weight, Tensor& q, Tensor& gate, Tensor& k, Tensor& v,
                      LinearPolicy policy, WorkspaceArena& workspace, cudaStream_t stream) {
+    NINFER_OP_PROF_T3("attn_input_proj", stream, x.ne[1], query_key_weight.k, query_key_weight.n);
     validate_policy(policy);
     if (t2_pair_project(x, query_key_weight, gate_value_weight, q, gate, k, v, policy, &workspace,
                         stream)) {
         return;
     }
-    require_split_profile(x, query_key_weight, gate_value_weight, q, gate, k, v);
+    const SplitAttnGeometry geometry =
+        require_split_profile(x, query_key_weight, gate_value_weight, q, gate, k, v);
     const bool fp16         = detail::sm70::covers(query_key_weight, x.ne[1], Product::Attention) &&
                               detail::sm70::covers(gate_value_weight, x.ne[1], Product::Attention);
     const auto project_fp16 = [&] {
@@ -436,14 +496,19 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_weight,
         project_fp16();
         return;
     }
-    if (allows_a8_int(policy) &&
+    if ((split_attn_is_27b(geometry) || split_attn_is_9b(geometry)) && allows_a8_int(policy) &&
         detail::q4_q5_attn_input_a8_supported(query_key_weight, gate_value_weight, x.ne[1])) {
         detail::q4_q5_attn_input_a8_launch(x, query_key_weight, gate_value_weight, q, gate, k, v,
                                            workspace, stream);
         return;
     }
-    detail::q4_q5_attn_input_dispatch(x, query_key_weight, gate_value_weight, q, gate, k, v,
-                                      stream);
+    if (split_attn_is_27b(geometry)) {
+        detail::q4_q5_attn_input_dispatch(x, query_key_weight, gate_value_weight, q, gate, k, v,
+                                          stream);
+        return;
+    }
+    q4_q5_generic_split(x, query_key_weight, gate_value_weight, geometry, q, gate, k, v, policy,
+                        &workspace, stream);
 }
 
 namespace {
@@ -462,6 +527,24 @@ std::size_t split_route_bytes(QType query_key_qtype, std::int32_t query_key_rows
             bytes = std::max(bytes,
                              linear_workspace_capacity_bytes(QType::T2_G128_FP16, rows, input_rows,
                                                              policy, min_tokens, max_tokens));
+        }
+        return bytes;
+    }
+    const bool registered_9b = query_key_qtype == QType::Q4_G64_FP16 && query_key_rows == 5120 &&
+                               gate_value_qtype == QType::Q5_G64_FP16 && gate_value_rows == 5120 &&
+                               input_rows == 4096;
+    if (registered_9b) {
+        // The generic row-split linear route needs no workspace; the integer A8 route and the
+        // cuBLAS prefill route do, where the policy admits them.
+        std::size_t bytes = allows_a8_int(policy)
+                                ? detail::q4_q5_attn_input_a8_workspace_capacity_bytes_for(
+                                      input_rows, min_tokens, max_tokens)
+                                : 0;
+        if (allows_cublas_prefill(policy)) {
+            bytes = std::max(bytes,
+                             detail::w4_cublas_projection_workspace_capacity_bytes(
+                                 std::max(query_key_rows, gate_value_rows), input_rows, min_tokens,
+                                 max_tokens));
         }
         return bytes;
     }
@@ -520,25 +603,28 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_weight,
                         LinearPolicy::A16Only, nullptr, stream)) {
         return;
     }
-    constexpr std::int32_t kHidden = 5120;
-    constexpr std::int32_t kQRows  = 6144;
-    constexpr std::int32_t kKvRows = 1024;
-    const std::int32_t cols        = x.ne[1];
-    require_matrix(x, kHidden, cols, "x");
-    require_matrix(q, kQRows, cols, "q");
-    require_matrix(gate, kQRows, cols, "gate");
-    require_matrix(k, kKvRows, cols, "k");
-    require_matrix(v, kKvRows, cols, "v");
-    require_rowsplit(query_key_weight, QType::Q4_G64_FP16, kQRows + kKvRows, "query/key weight");
-    require_rowsplit(gate_value_weight, QType::Q5_G64_FP16, kQRows + kKvRows, "gate/value weight");
-
-    detail::q4_q5_attn_input_dispatch(x, query_key_weight, gate_value_weight, q, gate, k, v,
-                                      stream);
+    const std::int32_t cols = x.ne[1];
+    if (cols <= 0) { throw std::invalid_argument("attn_input_proj: T must be positive"); }
+    if (query_key_weight.qtype != QType::Q4_G64_FP16 ||
+        gate_value_weight.qtype != QType::Q5_G64_FP16) {
+        throw std::invalid_argument("attn_input_proj: unsupported weight format");
+    }
+    const SplitAttnGeometry geometry =
+        require_split_profile(x, query_key_weight, gate_value_weight, q, gate, k, v);
+    if (split_attn_is_27b(geometry)) {
+        detail::q4_q5_attn_input_dispatch(x, query_key_weight, gate_value_weight, q, gate, k, v,
+                                          stream);
+        return;
+    }
+    q4_q5_generic_split(x, query_key_weight, gate_value_weight, geometry, q, gate, k, v,
+                        LinearPolicy::A16Only, nullptr, stream);
 }
 
 void attn_input_proj(const Tensor& x, const Weight& query_key_gate_value_weight, Tensor& q,
                      Tensor& gate, Tensor& k, Tensor& v, LinearPolicy policy,
                      WorkspaceArena& workspace, cudaStream_t stream) {
+    NINFER_OP_PROF_T3("attn_input_proj", stream, x.ne[1], query_key_gate_value_weight.k, query_key_gate_value_weight.n);
+    NINFER_SYNC_PROBE("attn_input_proj", stream);
     dispatch_single_parent(x, query_key_gate_value_weight, q, gate, k, v, policy, &workspace,
                            stream);
 }

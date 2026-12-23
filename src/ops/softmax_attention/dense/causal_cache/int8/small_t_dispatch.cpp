@@ -78,6 +78,11 @@ SmallTI8Tier small_t_i8_select_tier(std::int32_t group_size, std::int32_t model_
         routed && (*routed != Pipelined || !partition.strided())) {
         return *routed;
     }
+    if (group_size == 4) {
+        // The 9B geometry holds at most 24 query rows in two 16-row tiles, which build only the
+        // W8C2K32 (one row tile) and W8C2K32/W16C1K32 (two row tiles) shapes.
+        return rows == 2 && window <= 2054 ? W16C1K32 : W8C2K32;
+    }
     if (width >= 6) {
         // Small grids need more warps per CTA. From 2K to 8K, Bc=64 halves key loop iterations;
         // dynamic smem avoids penalizing the long-context path.
@@ -227,6 +232,8 @@ NINFER_SMALL_T_I8_DISPATCH(CausalD256H24Kv4, CausalAppendInput)
 NINFER_SMALL_T_I8_DISPATCH(CausalD256H24Kv4, CausalCachedInput)
 NINFER_SMALL_T_I8_DISPATCH(CausalD256H16Kv2, CausalAppendInput)
 NINFER_SMALL_T_I8_DISPATCH(CausalD256H16Kv2, CausalCachedInput)
+NINFER_SMALL_T_I8_DISPATCH(CausalD256H16Kv4, CausalAppendInput)
+NINFER_SMALL_T_I8_DISPATCH(CausalD256H16Kv4, CausalCachedInput)
 #undef NINFER_SMALL_T_I8_DISPATCH
 
 } // namespace ninfer::ops::detail

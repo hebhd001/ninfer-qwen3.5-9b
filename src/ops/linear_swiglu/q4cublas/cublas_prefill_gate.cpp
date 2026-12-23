@@ -16,8 +16,8 @@ constexpr std::int32_t kIntegerTile = 128;
 } // namespace
 
 const CublasPrefillFamily* cublas_linear_add_family(std::int32_t input_rows) noexcept {
-    if (input_rows == 17408) { return &kCublasDown; }
-    if (input_rows == 6144) { return &kCublasOut; }
+    if (input_rows == 17408 || input_rows == 12288) { return &kCublasDown; }
+    if (input_rows == 6144 || input_rows == 4096) { return &kCublasOut; }
     return nullptr;
 }
 

@@ -212,4 +212,13 @@ void bf16_gdn_norm_gating_proj_35_launch(const Tensor& x, const Tensor& norm_wei
     launch_norm_gating_simt<2048, 32, 256>(x, norm_weight, eps, h, a_weight, b_weight, alog, bias,
                                            g, beta, signs, stream, vector_input, transposed);
 }
+
+void bf16_gdn_norm_gating_proj_9_launch(const Tensor& x, const Tensor& norm_weight, float eps,
+                                        Tensor& h, const Weight& a_weight, const Weight& b_weight,
+                                        const Tensor& alog, const Tensor& bias, Tensor& g,
+                                        Tensor& beta, const Tensor* signs, cudaStream_t stream,
+                                        void* vector_input, bool transposed) {
+    launch_norm_gating_simt<4096, 32, 512>(x, norm_weight, eps, h, a_weight, b_weight, alog, bias,
+                                           g, beta, signs, stream, vector_input, transposed);
+}
 } // namespace ninfer::ops::detail
