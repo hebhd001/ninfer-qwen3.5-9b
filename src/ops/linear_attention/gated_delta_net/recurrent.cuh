@@ -25,9 +25,11 @@ static_assert(kStateDim % kWarpSize == 0);
 static_assert(kQkPerLane == 4);
 static_assert(kStateDim % kBlockDv == 0);
 
+// The 50 MB FP32 state is streamed once per token and will not be reused from L1; bypass L1 so it
+// does not evict the q/k/v and gate lines the recurrence reads from the same SM.
 __device__ __forceinline__ void load_qk_lane(float (&reg)[kQkPerLane], const float* base,
                                              std::uint32_t dqk_base) {
-    store_vec(reg, load_vec<float4>(base + dqk_base));
+    store_vec(reg, load_global<float4, Cache::cg>(base + dqk_base));
 }
 
 __device__ __forceinline__ void store_qk_lane(const float (&reg)[kQkPerLane], float* base,
@@ -39,7 +41,7 @@ __device__ __forceinline__ void store_qk_lane(const float (&reg)[kQkPerLane], fl
 // after every token (round_state_tile).
 __device__ __forceinline__ void load_qk_lane(float (&reg)[kQkPerLane], const __half* base,
                                              std::uint32_t dqk_base) {
-    const uint2 bits = load_vec<uint2>(base + dqk_base);
+    const uint2 bits = load_global<uint2, Cache::cg>(base + dqk_base);
     const float2 lo  = __half22float2(*reinterpret_cast<const __half2*>(&bits.x));
     const float2 hi  = __half22float2(*reinterpret_cast<const __half2*>(&bits.y));
     reg[0]           = lo.x;

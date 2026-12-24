@@ -87,22 +87,27 @@ struct Q4RowSplitGemvSchedule {
                   "Q4 GEMV lane mapping and decode mode must describe the same packed ownership");
     static_assert((kCodeTransfer == Q4GemvCodeTransfer::SyncVector16 &&
                    kScaleAccess == Q4GemvScaleAccess::Scalar16Shuffle && kPipelineStages == 1 &&
-                   kCodeCache == Cache::ca) ||
+                   (kCodeCache == Cache::ca || kCodeCache == Cache::cg)) ||
                       (kCodeTransfer == Q4GemvCodeTransfer::AsyncVector16 &&
                        kScaleAccess == Q4GemvScaleAccess::SharedPair32),
                   "Q4 GEMV transfer and scale schedules must select an implemented path");
 };
 
+// Decode GEMV streams multi-gigabyte weights once per token: L1 allocation (ca) only evicts the
+// activation and scale lines while yielding no weight reuse. Match the small-T MMA route's cg policy
+// (L2 only) so the streaming codes/scales do not thrash L1.
+// Two cp.async stages overlap the next tile's weight fetch with the current tile's FMA loop; the
+// ring is only ~4.4 KiB per CTA, so occupancy is unchanged.
 using Q4GemvR4W1DirectSchedule =
-    Q4RowSplitGemvSchedule<4, 1, 16, 1, Q4GemvActivationAccess::Direct,
+    Q4RowSplitGemvSchedule<4, 1, 16, 2, Q4GemvActivationAccess::Direct,
                            Q4GemvLaneMapping::PackedWord8, Q4GemvDecodeMode::Fp16Mantissa,
                            Q4GemvCodeTransfer::AsyncVector16, Q4GemvScaleAccess::SharedPair32,
-                           Cache::ca, 0, 1>;
+                           Cache::cg, 0, 1>;
 using Q4GemvR1Q8DirectSchedule =
     Q4RowSplitGemvSchedule<1, 8, 16, 1, Q4GemvActivationAccess::Direct,
                            Q4GemvLaneMapping::PackedByte2, Q4GemvDecodeMode::ScalarInteger,
                            Q4GemvCodeTransfer::SyncVector16, Q4GemvScaleAccess::Scalar16Shuffle,
-                           Cache::ca, 80, 1>;
+                           Cache::cg, 80, 1>;
 
 template <class Schedule, Q4GemvScaleAccess ScaleAccess = Schedule::kScaleAccess>
 struct Q4GemvTileStorage;
@@ -275,14 +280,16 @@ q4_gemv_dot_byte_static(Q4GemvTileStorage<Schedule>& shared_tiles, int cta_warp,
     auto* shared_codes       = shared_tiles.codes[cta_warp][0];
     const auto* global_codes = reinterpret_cast<const uint4*>(
         code_row + static_cast<std::int64_t>(group_begin) * Q4RowSplitStorage::kCodeBytesPerGroup);
-    if (lane < kActiveCodeVectors) { shared_codes[lane] = global_codes[lane]; }
+    if (lane < kActiveCodeVectors) {
+        shared_codes[lane] = load_global<uint4, Schedule::kCodeCache>(&global_codes[lane]);
+    }
     __syncwarp();
 
     std::uint16_t lane_scale_bits = 0;
     if (lane < GroupsPerWarp) {
-        lane_scale_bits =
-            load_vec<std::uint16_t>(scale_row + static_cast<std::int64_t>(group_begin + lane) *
-                                                    Q4RowSplitStorage::kScaleBytesPerGroup);
+        lane_scale_bits = load_global<std::uint16_t, Schedule::kCodeCache>(
+            scale_row + static_cast<std::int64_t>(group_begin + lane) *
+                            Q4RowSplitStorage::kScaleBytesPerGroup);
     }
 
     const auto* tile_codes       = reinterpret_cast<const std::uint8_t*>(shared_codes);
@@ -333,12 +340,14 @@ __device__ __forceinline__ float q4_gemv_dot_byte_sync(Q4GemvTileStorage<Schedul
         const auto* global_codes =
             reinterpret_cast<const uint4*>(code_row + static_cast<std::int64_t>(tile_group_begin) *
                                                           Q4RowSplitStorage::kCodeBytesPerGroup);
-        if (lane < active_code_vectors) { shared_codes[lane] = global_codes[lane]; }
+        if (lane < active_code_vectors) {
+            shared_codes[lane] = load_global<uint4, Schedule::kCodeCache>(&global_codes[lane]);
+        }
         __syncwarp();
 
         std::uint16_t lane_scale_bits = 0;
         if (lane < active_groups) {
-            lane_scale_bits = load_vec<std::uint16_t>(
+            lane_scale_bits = load_global<std::uint16_t, Schedule::kCodeCache>(
                 scale_row + static_cast<std::int64_t>(tile_group_begin + lane) *
                                 Q4RowSplitStorage::kScaleBytesPerGroup);
         }

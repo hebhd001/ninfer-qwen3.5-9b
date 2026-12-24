@@ -161,10 +161,11 @@ __launch_bounds__(256, resident_ctas_bound(256, MinBlocks)) __global__
             const int row        = tid;
             const int weight_row = row_policy.weight_row(
                 (tile0 + row / 16) * RowPolicy::kOutputRowsPerTile, row % 16);
-            cp_async<2 * kKWarps>(&stage.scales[row][0],
-                                  scales + (static_cast<std::int64_t>(weight_row) * (hidden / 64) +
-                                            group_k0 / 64) *
-                                               2);
+            cp_async<2 * kKWarps,
+                     (2 * kKWarps == 16 ? Q4KSplitMmaSchedule::kCodeCache : Cache::ca)>(
+                &stage.scales[row][0],
+                scales + (static_cast<std::int64_t>(weight_row) * (hidden / 64) + group_k0 / 64) *
+                             2);
         }
     };
 
