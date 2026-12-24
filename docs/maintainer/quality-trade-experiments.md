@@ -377,3 +377,52 @@ cuBLAS routes are lossy and stay opt-in. For Qwen3.5-9B, automatic MTP uses one 
 (verify width 2): on the fixed chat prompt it accepts 1.78 tokens/round against 2.00 for the
 default width 3, while each wider round costs an extra MTP layer plus output-head pass; the
 greedy and sampled outputs are byte-identical to the wider window at the same seed.
+
+## Qwen3.5-9B MTP width and concurrency (RTX 4090, sm_89)
+
+Measured on a 24 GB RTX 4090 with `--max-context 131072 --kv-dtype int8 --prefill-cublas
+--no-prefill-cublas-projections --prefill-chunk 2048 --vision`, `temperature=0`, cold prefix
+(`cache_n=0`), code corpus. The same `draft_tokens=6` that is wasteful for a lone request is
+also suboptimal under concurrency; the optimum depends on the batch size.
+
+Single request, 256 output tokens (A6000 pure-MTP ablation for context, ngram=0):
+
+| config | acceptance | decode |
+|---|---:|---:|
+| `--spec none` | — | 51.7 tok/s |
+| `--spec mtp --draft-tokens 1` | 76.3% | 67.8 tok/s (+31%) |
+| `--spec mtp --draft-tokens 3` | 37.1% | 56.3 tok/s |
+| `--spec mtp --draft-tokens 6` | 24.2% | 49.9 tok/s |
+
+4090 128K with `--draft-tokens 6` gave 144.9 tok/s (acceptance 24.3%); switching to
+`--draft-tokens 3` gave 184.3 tok/s (acceptance 34.5%), +27%.
+
+Eight concurrent requests, 64K context (`--max-context 65536 --max-concurrency 8`), identical
+prompts/seeds for both rows:
+
+| config | 4K×8 total | 4K×8 avg decode | 16K×8 total | 16K×8 avg decode | 60K×8 total | 60K×8 avg decode |
+|---|---:|---:|---:|---:|---:|---:|
+| `--draft-tokens 1` | 151.2 tok/s | 88.5 tok/s | 56.7 tok/s | 76.5 tok/s | 12.3 tok/s | 53.4 tok/s |
+| `--draft-tokens 3 --adaptive-mtp` | **166.7 tok/s** | **197.0 tok/s** | **79.3 tok/s** | **196.0 tok/s** | **14.0 tok/s** | **164.7 tok/s** |
+
+`BatchSpeculationGate` (src/runtime/contract/mtp_adaptive.h) selects speculation vs plain
+batched steps per row count from measured round cost. With `draft_tokens=1`, 8-row rounds
+commit too few tokens to beat plain steps, so lanes fall back to ordinary decoding and draw
+the 5.5 GiB weight stream independently (per-lane decode 48.9–181.1 tok/s). With
+`draft_tokens=3 --adaptive-mtp`, `decode_mtp_batch` runs an 8-lane cohort where the draft
+forward is amortized across rows, and `MtpAdaptiveController` picks the verify width from
+measured draft survival (greedy output unchanged); per-lane decode becomes uniform
+(169.8–243.4 tok/s). Single-request decode only drops 4.4% (263.6 → 251.9 tok/s), so
+`--draft-tokens 3 --adaptive-mtp` is the recommended profile for concurrent serving.
+`--decode-rounds-per-prefill 1` and `--prefill-stall-budget-ms round` were also tested under
+8-way concurrency and gave no gain; leave them off.
+
+VRAM sizing for 9B (`head_dim=256`, `num_key_value_heads=4`, 8 full-attention layers,
+24 GDN layers): int8 KV is 16 KiB/token (1.0 GiB at 64K, 2.0 GiB at 128K), GDN recurrent
+state is 48 MiB/request, plus ~7–8 GiB fixed for weights (5.80 GiB), CUDA context, cuBLAS
+workspace and CUDA graphs. Hybrid prefix cache uses remaining free VRAM for KV blocks, so
+64K × 8 reaches ~21/24 GiB; 128K fits only 3–4 concurrent requests on a 24 GB card, and
+32K fits 12–14. The ~10 GiB "Shared GPU Memory" shown by Windows Task Manager is ninfer's
+default `--host-cache-mib 8192` pinned host KV/state tier (plus staging buffers), not VRAM
+spilling; active lanes stay in dedicated VRAM, and only evicted prefix restores pay a
+~40–100 ms PCIe read.
